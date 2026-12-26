@@ -6,9 +6,9 @@ The goal of the fork is to fit Muse Glimmer 1.5 30B, its draft model and as much
 
 ## What changed
 
-The work is on branch `muse-r3`, in two commits on top of the `v2.13.0` tag. See them with `git log -p v2.13.0..muse-r3`.
+The work is on branch `muse-r3`, in three commits on top of the `v2.13.0` tag. See them with `git log -p v2.13.0..muse-r3`.
 
-The second commit:
+The first applies the earlier local tuning, the third adds this page and the packaging script, and the second:
 
 - fixes two audit findings (a clamp on a rescale value, and accumulators that were not zeroed)
 - processes vision blocks and the draft model's context in chunks, and frees layer buffers sooner, saving 456 MiB of VRAM
