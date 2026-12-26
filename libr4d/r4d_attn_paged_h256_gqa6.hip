@@ -25,6 +25,106 @@
 #include <cstring>
 #include <algorithm>
 using std::max;
+#ifdef RAD_R4D_MUSE_ONLY
+/* Muse-only build: only the host dispatch wrappers for h128/gqa4 (DFlash2) and h128/gqa16w
+ * (Muse sliding window) are needed; skip the h256/gqa6 device kernels and other geometries. */
+static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
+    if (which == 1) return (int64_t)r4d_attn_decode_h128_gqa4_scratch_bytes(r);
+    if (which == 7) return (int64_t)r4d_attn_decode_h128_gqa16w_scratch_bytes(r);
+    return 0;
+}
+
+static int64_t decode_scratch(const RadArgs* a, int head_dim, int which, long long row = 0,
+                              int rep = 1, bool q_pitched = false) {
+    const int sp = split_of(a);
+    if (sp < 0) return R4D_NO(RAD_E_INVAL);
+    R4DArgs r;
+    const long long n_head   = r4d_geti_or(a, "n_head", 0);
+    const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
+    if (n_head > 0 && max_seqs > 0) {
+        std::memset(&r, 0, sizeof(r));
+        r.head_dim  = head_dim;
+        r.q_heads   = (int)n_head;
+        const long long gqa = r4d_geti_or(a, "gqa", 1);
+        r.kv_heads  = (int)(gqa > 0 ? n_head / gqa : n_head) * rep;
+        r.kv_rep    = rep;
+        r.num_seqs  = (int)max_seqs;
+        const long long q_hi = std::max(1LL, r4d_geti_or(a, "q_len", 1));
+        r.max_ctx   = (int)r4d_geti_or(a, "max_ctx", 0);
+        r.block_size = (int)r4d_geti_or(a, "block_size", 16);
+        r.splits    = sp;
+        if (r.max_ctx <= 0) return R4D_NO(RAD_E_INVAL);
+        int64_t worst = 0;
+        for (long long q = 1; q <= q_hi; ++q)
+            for (long long n = 1; n <= max_seqs; ++n) {
+                r.q_len    = (int)q;
+                r.num_seqs = (int)n;
+                const int64_t need = decode_scratch_bytes_of(&r, which);
+                if (need > worst) worst = need;
+            }
+        return worst;
+    }
+    int rc = fill_paged_row(a, &r, head_dim, row > 0 ? row : 2LL * head_dim, q_pitched);
+    if (rc != RAD_OK) return rc;
+    r.kv_heads *= rep;
+    r.kv_rep = rep;
+    r.splits = sp;
+    return decode_scratch_bytes_of(&r, which);
+}
+
+static int decode_common(const RadArgs* a, R4DArgs* r, int head_dim, int which, long long row = 0,
+                         int rep = 1, bool q_pitched = false) {
+    const int sp = split_of(a);
+    if (sp < 0) return R4D_NO(RAD_E_INVAL);
+    int rc = fill_paged_row(a, r, head_dim, row > 0 ? row : 2LL * head_dim, q_pitched);
+    if (rc != RAD_OK) return rc;
+    if (q_pitched && r->q_ld == 0) r->q_ld = (long)r->q_heads * head_dim;
+    r->kv_heads *= rep;
+    r->kv_rep = rep;
+    r->splits = sp;
+    const int64_t need = decode_scratch_bytes_of(r, which);
+    if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
+    return RAD_OK;
+}
+
+extern "C" int64_t r4d_rad_attn_decode_h128_i8_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 1, 260);
+}
+extern "C" int r4d_rad_attn_decode_h128_i8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 1, 260);
+    return rc != RAD_OK ? rc : r4d_attn_decode_h128_gqa4_i8kv(&r, (hipStream_t)s);
+}
+
+extern "C" int     r4d_rad_attn_window_h128_gqa16_i8(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*);
+static bool g16w_scalar(void) {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_R4D_WIN_DECODE");
+        if (!e || !e[0] || !std::strcmp(e, "1")) return false;
+        if (!std::strcmp(e, "0")) {
+            std::fprintf(stderr, "[r4d] RADIANCE_R4D_WIN_DECODE=0: the gqa-16 windowed decode rows "
+                                 "run the scalar windowed kernel (attn_window_h128_gqa16)\n");
+            return true;
+        }
+        std::fprintf(stderr, "[r4d] RADIANCE_R4D_WIN_DECODE='%s' ignored: want 0 or 1\n", e);
+        return false;
+    }();
+    return v;
+}
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs* a) {
+    const int64_t d = decode_scratch(a, 128, 7, 260);
+    if (d < 0) return d;
+    const int64_t w = r4d_rad_attn_window_h128_scratch(a);
+    return w > d ? w : d;
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa16w_i8(const RadArgs* a, RadStream s) {
+    if (g16w_scalar()) return r4d_rad_attn_window_h128_gqa16_i8(a, s);
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 7, 260);
+    return rc != RAD_OK ? rc : r4d_attn_decode_h128_gqa16w_i8kv(&r, (hipStream_t)s);
+}
+#else
 #include "r4d_attn_prefill_h256_gqa6.hip"
 #include "r4d_attn_decode_h256_gqa6.hip"
 #include "r4d_attn_prefill_split.h"
@@ -568,3 +668,4 @@ DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_i8, r4d_attn_decode_h128_gqa4_rep_i8kv, fals
 DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_bf16, r4d_attn_decode_h128_gqa4_rep_bf16kv, false, 128, 1, 0, 2, true)
 #undef DEF_DEC
 #undef DEF_SCR
+#endif /* !RAD_R4D_MUSE_ONLY */

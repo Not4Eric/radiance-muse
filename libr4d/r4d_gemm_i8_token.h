@@ -61,7 +61,8 @@ void i8_token_rescale(const int8_t* __restrict__ A, const float* __restrict__ Sa
 #pragma unroll
                 for (uint32_t b = 0; b < 4; ++b) {
                     const float v = (float)((int32_t)(w[d] << (24u - 8u * b)) >> 24) * f;
-                    q |= ((uint32_t)__float2int_rn(v) & 255u) << (8u * b);
+                    const int32_t iv = max(-127, min(127, __float2int_rn(v)));
+                    q |= ((uint32_t)iv & 255u) << (8u * b);
                 }
                 w[d] = q;
             }

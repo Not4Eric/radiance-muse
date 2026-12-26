@@ -58,6 +58,87 @@ constexpr uint32_t kFKNarrow = 256;
 // ---- the prefill tile: its geometry and body (shared with the IQR tile) ------------------------
 #include "r4d_gemm_8a8_prefill.h"
 
+#ifdef RAD_R4D_MUSE_ONLY
+constexpr uint32_t kSplitTarget = 128u;
+constexpr uint32_t kSplitThinCap = 64u;
+constexpr uint32_t kMaxCtr = 8192;
+
+unsigned int* split_ctr(RadStream s, const void* out) {
+    return r4d::keyed_block(r4d::Keyed::SplitI8, s, out, (size_t)kMaxCtr * sizeof(unsigned int));
+}
+uint32_t narrow_mw(uint32_t n, uint32_t m) {
+    uint32_t mw = 4u;
+    if (m > 16u && (n % 128u) == 0u) mw = 8u;
+    if (m > 32u && n >= 2048u && (n % 256u) == 0u) mw = 16u;
+    return mw;
+}
+inline uint32_t narrow_fk(uint32_t K) { return (K % kFKNarrow == 0u) ? kFKNarrow : 128u; }
+std::atomic<uint32_t> g_split_waves_force{0u};
+uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out,
+                       uint32_t target = kSplitTarget) {
+    *ck_out = 0;
+    if (const uint32_t f = g_split_waves_force.load(std::memory_order_relaxed)) target = f;
+    const uint32_t mw = narrow_mw(N, M);
+    const uint32_t fm = mw * 16u;
+    const uint32_t gx = (N + fm - 1) / fm;
+    if (K < 512u || gx * mw >= target) return 1;
+    const uint32_t want = (target + gx * mw - 1) / (gx * mw);
+    uint32_t ckw = ((K / want) + kBlock - 1u) / kBlock * kBlock;
+    if (ckw < kBlock) ckw = kBlock;
+    uint32_t k2 = (K + ckw - 1) / ckw;
+    if (k2 > kSplitThinCap && (uint64_t)N * M < 8192) k2 = kSplitThinCap;
+    if (k2 < 2) return 1;
+    const uint32_t fk = narrow_fk(K);
+    uint32_t ck = ((K + k2 - 1) / k2 + fk - 1u) / fk * fk;
+    k2 = (K + ck - 1) / ck;
+    if (k2 < 2) return 1;
+    *ck_out = ck;
+    return k2;
+}
+
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
+                                 const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
+                                 uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
+                                 uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld) {
+    gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, true>(
+        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{}, nullptr, nullptr, w_ld);
+}
+}  // namespace
+
+uint32_t r4d_8a8_narrow_mw(uint32_t n, uint32_t m) { return narrow_mw(n, m); }
+uint32_t r4d_8a8_narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck, uint32_t target) {
+    return narrow_ksplit(N, K, M, ck, target);
+}
+unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out) { return split_ctr(s, out); }
+extern "C" int r4d_gemm_i8a8_group(void) { return (int)kBlock; }
+extern "C" void r4d_gemm_i8a8_pin_split_waves(int waves) {
+    g_split_waves_force.store(waves > 0 ? (uint32_t)waves : 0u, std::memory_order_relaxed);
+}
+
+extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
+    I8GemmOps g;
+    const int rc = i8_gemm_ops(a, &g);
+    if (rc != RAD_OK) return rc;
+    if (g.a->dtype != RAD_I8 || g.b->dtype != RAD_I8 || g.bscale->dtype != RAD_BF16 ||
+        g.ascale->dtype != RAD_F32 || g.y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    if (r4d_geti_or(a, "w_rb", 0) != 1 || g.group != R4D_I8_GROUP) return R4D_NO(RAD_E_SHAPE);
+    if (g.K % (int)kBlock || g.N % (int)kPBN) return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
+    const uint32_t m_blks = ((uint32_t)g.M + kPBM - 1u) / kPBM;
+    const uint32_t n_blks = (uint32_t)g.N / kPBN;
+    const int e = R4D_EMIT(s, gemm_8a8_prefill_row_kernel,
+                           dim3(r4d_cliff_rows(m_blks * n_blks, 1u, kPWaves), 1u, 1u),
+                           dim3(kPWaves * kWave), 0, (const uint8_t*)r4d_addr(g.a),
+                           (const float*)r4d_addr(g.ascale), (const uint8_t*)r4d_addr(g.b),
+                           (const uint16_t*)r4d_addr(g.bscale), (uint16_t*)r4d_addr(g.y),
+                           (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
+                           (uint32_t)g.sa_ld, (uint32_t)g.w_ld, (uint32_t)g.sw_ld);
+    return e == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
+}
+#else
+
 // Blocks the split aims for. A fixed tuning default, not derived from the CU count: `ksplit` sets
 // the order K partials are summed in, so deriving it would make output depend on the card.
 //
@@ -3054,4 +3135,5 @@ extern "C" int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs* a, RadStream s) {
         (long)(uintptr_t)s);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
+#endif /* !RAD_R4D_MUSE_ONLY */
 

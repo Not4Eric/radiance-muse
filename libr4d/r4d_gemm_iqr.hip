@@ -60,7 +60,11 @@ constexpr uint32_t kIqrSplitWaves = 512;
 #ifndef R4D_IQR_PART
 #define R4D_IQR_PART 0
 #endif
+#ifdef RAD_R4D_MUSE_ONLY
+constexpr int kIqrParts = 1;
+#else
 constexpr int kIqrParts = 4;
+#endif
 
 #define R4D_IQR_W(k, b, lv, l, lrb, sc) FormT<k, b, lv, l, lrb, sc>::word(),
 constexpr uint32_t kIqrWords[] = { R4D_IQR_FORMS(R4D_IQR_W) };
@@ -1613,6 +1617,14 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadS
 }
 
 #if R4D_IQR_PART == 0
+#ifdef RAD_R4D_MUSE_ONLY
+extern "C" int r4d_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) { return r4d_iqr_m64_p0(a, s); }
+extern "C" int r4d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return r4d_iqr_gated_p0(a, s); }
+extern "C" int r4d_rad_gemm_iqr_gated_tiled(const RadArgs* a, RadStream s) {
+    return r4d_iqr_gated_tiled_p0(a, s);
+}
+extern "C" int r4d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) { return r4d_iqr_tiled_p0(a, s); }
+#else
 /* The rows' entry points: each call goes to the part that builds its weight's form, which parses
  * and checks the operands itself. */
 using IqrPartFn = int (*)(const RadArgs*, RadStream);
@@ -1655,4 +1667,5 @@ extern "C" int r4d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) {
                                         r4d_iqr_tiled_p3 };
     return iqr_by_part(fn, a, s);
 }
+#endif
 #endif

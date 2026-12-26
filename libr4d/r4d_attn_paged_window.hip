@@ -1435,6 +1435,14 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
 /* ------------------------------------------------------------------ the exported entry points */
 extern "C" {
 
+int r4d_attn_prefill_i8x2_try(const RadArgs* a, RadStream s, int win);
+int r4d_rad_attn_window_h128_gqa16_i8(const RadArgs* a, RadStream s) {
+    if (const int rc8 = r4d_attn_prefill_i8x2_try(a, s, 1); rc8 <= 0) return rc8;
+    return r4d_win::launch_attn<128, 16, 2>(a, s);
+}
+int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*) { return r4d_win::scratch_need<128>(); }
+
+#ifndef RAD_R4D_MUSE_ONLY
 /* Each geometry at the bf16 cache and at the int8 one (kv_store_i8's layout, KV8 2). */
 #define R4D_WIN_DEF(HD, G)                                                                        \
     int r4d_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
@@ -1447,14 +1455,8 @@ extern "C" {
  * launch_attn the sink variant below already runs at this geometry. */
 R4D_WIN_DEF(64, 7)  /* Ming-3.0-tts: 14 query heads over 2, full and a 65-key sliding window */
 R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4)
-/* ...whose prefill chunks go to the 8-bit kernel at the int8 cache (r4d_attn_prefill_h128_i8x2.hip). */
-int r4d_attn_prefill_i8x2_try(const RadArgs* a, RadStream s, int win);
 int r4d_rad_attn_window_h128_gqa16_bf16(const RadArgs* a, RadStream s) {
     return r4d_win::launch_attn<128, 16, 0>(a, s);
-}
-int r4d_rad_attn_window_h128_gqa16_i8(const RadArgs* a, RadStream s) {
-    if (const int rc8 = r4d_attn_prefill_i8x2_try(a, s, 1); rc8 <= 0) return rc8;
-    return r4d_win::launch_attn<128, 16, 2>(a, s);
 }
 R4D_WIN_DEF(256, 1) R4D_WIN_DEF(256, 2) R4D_WIN_DEF(256, 4) R4D_WIN_DEF(256, 8)
 R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) R4D_WIN_DEF(512, 16)
@@ -1514,8 +1516,8 @@ R4D_WINSINK_DEF(64, 8) R4D_WINSINK_DEF(128, 8) R4D_WINSINK_DEF(128, 16)
 /* Called at declare with no tensors. Partials are capped at kPartBudget (tile, head, split)
  * triples for any batch, so the size is a constant. */
 int64_t r4d_rad_attn_window_h64_scratch(const RadArgs*)  { return r4d_win::scratch_need<64>(); }
-int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*) { return r4d_win::scratch_need<128>(); }
 int64_t r4d_rad_attn_window_h256_scratch(const RadArgs*) { return r4d_win::scratch_need<256>(); }
 int64_t r4d_rad_attn_window_h512_scratch(const RadArgs*) { return r4d_win::scratch_need<512>(); }
+#endif
 
 }  /* extern "C" */

@@ -1134,6 +1134,24 @@ bool read_only_by(const Program& prog, rad_weight w, const char* op) {
     return read;
 }
 
+bool read_only_by_dflash_sel(const Program& prog, rad_weight w) {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DFLASH_SEL_RAM");
+        return !(e && e[0] == '0');
+    }();
+    if (!on) return false;
+    bool read = false;
+    for (const OpInfo& o : prog.ops)
+        for (rad_weight ow : o.weights)
+            if (ow == w) {
+                if (o.op != "dflash_select" && o.op != "dflash_tree" &&
+                    o.op != "dflash_couple_propose")
+                    return false;
+                read = true;
+            }
+    return read;
+}
+
 /* --embedding-placement ram: the token embedding goes to the pinned host pool before any strategy
  * runs. The host pool is mapped (Pools::configure), so at the DeviceZeroCopy site the lookup
  * kernel reads its M rows over the link in place, a few KiB a decode step, and the table's VRAM

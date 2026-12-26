@@ -1124,6 +1124,7 @@ __global__ __launch_bounds__(1024) void r4dchain_gate_quant(R4D_GTQ_PARAMS) {
 #undef R4D_GTQ_PARAMS
 
 // -------------------------------------------------------- all-reduce -> rmsnorm -> quant
+#ifndef RAD_R4D_MUSE_ONLY
 //
 // The same norm with the tensor-parallel all-reduce that always precedes it folded in (o_proj,
 // out_proj and down_proj outputs are all-reduced, then normalised). Saves a launch, a dispatch gap
@@ -4876,6 +4877,7 @@ __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_post_had_quant_i8g_sp
 }
 #undef R4D_ARPHSP_ARGS
 #undef R4D_ARPHSP_PARAMS
+#endif /* !RAD_R4D_MUSE_ONLY */
 
 }  // namespace
 
@@ -5126,6 +5128,7 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     return (hipGetLastError() != hipSuccess) ? -4 : 0;
 }
 
+#ifndef RAD_R4D_MUSE_ONLY
 // The fused all-reduce. The IPC arguments are r4d_ar_oneshot_2rank_exact's (double-buffered
 // scratch, per-block flags, device-resident sequence counters); the rest are rmsnorm_quant_launch's,
 // except:
@@ -5992,6 +5995,7 @@ extern "C" int r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer
 
 // ============================================================== the plugin ABI entry points
 //
+#endif /* !RAD_R4D_MUSE_ONLY */
 // The shared operand reader is r4d_quant_args.h; see libr4d/r4d_args.h.
 /* ================================================================== the two fused quantisers
  *

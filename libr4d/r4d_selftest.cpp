@@ -270,35 +270,35 @@ static bool load(Plugin* pl, const char* path) {
             }
         }
     }
+    auto opt_sym = [](void* h, const char* name, auto* out) {
+        if (void* p = dlsym(h, name)) std::memcpy(out, &p, sizeof(p));
+    };
     okall &= sym(pl->h, "r4d_gemm_i8a8_pin_split_waves", &pl->pin_split_waves);
-    okall &= sym(pl->h, "r4d_qsa_score_pin_form", &pl->pin_qsa);
-    okall &= sym(pl->h, "r4d_moe_gemm_pin_prefill", &pl->pin_moe);
-    okall &= sym(pl->h, "r4d_moe_gemm_pin_fk", &pl->pin_fk);
-    okall &= sym(pl->h, "r4d_moe_gemm_pin_down_tile", &pl->pin_dtile);
-    okall &= sym(pl->h, "r4d_moe_gather_pin_form", &pl->pin_gather);
-    okall &= sym(pl->h, "r4d_moe_gemm_pin_down_dec", &pl->pin_ddec);
-    okall &= sym(pl->h, "r4d_hc_read_pin_prefill", &pl->pin_hc);
-    okall &= sym(pl->h, "r4d_hc_read_pin_decode", &pl->pin_hc_dec);
-    okall &= sym(pl->h, "r4d_hc_rcp_check", &pl->hc_rcp_check);
-    if (pl->h_gen) {
-        void* p = dlsym(pl->h_gen, "gen_qsa_select_pin_form");
-        if (p) std::memcpy(&pl->pin_qsel, &p, sizeof(p));
-    }
-    if (!pl->pin_qsel) okall &= sym(pl->h, "r4d_qsa_select_pin_form", &pl->pin_qsel);
-    okall &= sym(pl->h, "r4d_mla_matrix_pin_form", &pl->pin_mla);
-    okall &= sym(pl->h, "r4d_attn_usel_gqa12_pin", &pl->pin_usel);
-    okall &= sym(pl->h, "r4d_attn_usel_gqa12_geom", &pl->usel_geom);
-    okall &= sym(pl->h, "r4d_mla_matrix_stats", &pl->mla_stats);
-    okall &= sym(pl->h, "r4d_mla_rows_pin_form", &pl->pin_mla_rows);
-    okall &= sym(pl->h, "r4d_ar_late_push_pin", &pl->pin_late_push);
-    okall &= sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
-    okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
-    okall &= sym(pl->h, "r4d_ar4_form_pin", &pl->pin_ar4_form);
-    okall &= sym(pl->h, "r4d_ar_traffic_rank", &pl->traffic_rank);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
-    okall &= sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
-    okall &= sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
-    okall &= sym(pl->h, "r4d_ar_instance_whole", &pl->ar_instance_whole);
+    opt_sym(pl->h, "r4d_qsa_score_pin_form", &pl->pin_qsa);
+    opt_sym(pl->h, "r4d_moe_gemm_pin_prefill", &pl->pin_moe);
+    opt_sym(pl->h, "r4d_moe_gemm_pin_fk", &pl->pin_fk);
+    opt_sym(pl->h, "r4d_moe_gemm_pin_down_tile", &pl->pin_dtile);
+    opt_sym(pl->h, "r4d_moe_gather_pin_form", &pl->pin_gather);
+    opt_sym(pl->h, "r4d_moe_gemm_pin_down_dec", &pl->pin_ddec);
+    opt_sym(pl->h, "r4d_hc_read_pin_prefill", &pl->pin_hc);
+    opt_sym(pl->h, "r4d_hc_read_pin_decode", &pl->pin_hc_dec);
+    opt_sym(pl->h, "r4d_hc_rcp_check", &pl->hc_rcp_check);
+    if (pl->h_gen) opt_sym(pl->h_gen, "gen_qsa_select_pin_form", &pl->pin_qsel);
+    if (!pl->pin_qsel) opt_sym(pl->h, "r4d_qsa_select_pin_form", &pl->pin_qsel);
+    opt_sym(pl->h, "r4d_mla_matrix_pin_form", &pl->pin_mla);
+    opt_sym(pl->h, "r4d_attn_usel_gqa12_pin", &pl->pin_usel);
+    opt_sym(pl->h, "r4d_attn_usel_gqa12_geom", &pl->usel_geom);
+    opt_sym(pl->h, "r4d_mla_matrix_stats", &pl->mla_stats);
+    opt_sym(pl->h, "r4d_mla_rows_pin_form", &pl->pin_mla_rows);
+    opt_sym(pl->h, "r4d_ar_late_push_pin", &pl->pin_late_push);
+    opt_sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
+    opt_sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
+    opt_sym(pl->h, "r4d_ar4_form_pin", &pl->pin_ar4_form);
+    opt_sym(pl->h, "r4d_ar_traffic_rank", &pl->traffic_rank);
+    opt_sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
+    opt_sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
+    opt_sym(pl->h, "r4d_ar_instance_whole", &pl->ar_instance_whole);
     ScopedAr8::apply = pl->ar8_settings;
     return okall;
 }

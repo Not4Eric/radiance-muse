@@ -40,13 +40,11 @@ constexpr int kROWB = 2 * kHD + 4, kVOFF = kHD, kKSOFF = 2 * kHD, kVSOFF = 2 * k
 constexpr float kShift = 6.0f, kGrow = 9.0f;
 
 __device__ __forceinline__ uint32_t pk_bf8x4(float a, float b, float c, float d) {
-    uint32_t u;   // left undefined: the two converts write both halves
-    const uint32_t w = __builtin_amdgcn_cvt_pk_bf8_f32(a, b, u, false);
+    const uint32_t w = __builtin_amdgcn_cvt_pk_bf8_f32(a, b, 0u, false);
     return __builtin_amdgcn_cvt_pk_bf8_f32(c, d, w, true);
 }
 __device__ __forceinline__ uint32_t pk_f8x4(float a, float b, float c, float d) {
-    uint32_t u;
-    const uint32_t w = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, u, false);
+    const uint32_t w = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
     return __builtin_amdgcn_cvt_pk_fp8_f32(c, d, w, true);
 }
 __device__ __forceinline__ float f16_lo(uint32_t w) {
