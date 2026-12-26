@@ -197,6 +197,131 @@ __global__ __launch_bounds__(HD) void r4dchain_qkv_norm_rope(GEN_QNR_PARAMS) {
 #undef GEN_QNR_ARGS
 #undef GEN_QNR_PARAMS
 
+/* A prefill step's form for head_dim 128 over the int8 cache with plain-gain norms (no gain operand,
+ * v stored as it is, no YaRN): the same bytes as the kernel above, from one block a token instead of
+ * one a head. A wave takes every fourth head and a lane four consecutive columns, so a head stays in
+ * registers (its norm, its rotary partner, sixteen lanes away, and its absmax meet across the wave, with
+ * no LDS and no barrier) and the token's 64 angles are computed once a wave, not once a head. The sum
+ * of squares keeps the order of head_ss (32 columns by butterfly from offset 16 down, then the four
+ * sums in order). */
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+template <uint32_t MASK> __device__ __forceinline__ float qp_xor(float v) {   /* MASK 1..15 */
+    return __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x160 | MASK, 15, 15, true));
+}
+__device__ __forceinline__ float qp_xor16(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return __uint_as_float(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, true, false));
+}
+#else
+template <uint32_t MASK> __device__ __forceinline__ float qp_xor(float v) { return __shfl_xor(v, MASK, 32); }
+__device__ __forceinline__ float qp_xor16(float v) { return __shfl_xor(v, 16, 32); }
+#endif
+__device__ __forceinline__ float qp_max(float m) {
+    m = fmaxf(m, qp_xor<1>(m)); m = fmaxf(m, qp_xor<2>(m)); m = fmaxf(m, qp_xor<4>(m));
+    m = fmaxf(m, qp_xor<8>(m));
+    return fmaxf(m, qp_xor16(m));
+}
+__device__ __forceinline__ void qp_load(const uint16_t* __restrict__ x, uint32_t c, float (&v)[4]) {
+    const uint2 u = *(const uint2*)(x + c);
+    v[0] = bf16w_lo(u.x); v[1] = bf16w_hi(u.x); v[2] = bf16w_lo(u.y); v[3] = bf16w_hi(u.y);
+}
+/* kv_put's KV 3 over a head held four columns a lane. */
+__device__ __forceinline__ void qp_put(uint8_t* __restrict__ row, uint16_t* __restrict__ scale,
+                                       const float (&v)[4], uint32_t lane) {
+    const float am = qp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    const __fp16 s16 = (__fp16)fminf(am / 127.0f, 515.0f);
+    const float sc = (float)s16;
+    uint32_t w = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float r = sc > 0.0f ? rintf(v[j] / sc) : 0.0f;
+        w |= ((uint32_t)(int)fminf(fmaxf(r, -127.0f), 127.0f) & 0xffu) << (8 * j);
+    }
+    *(uint32_t*)(row + lane * 4u) = w;
+    if (lane == 0u) *scale = __builtin_bit_cast(uint16_t, s16);
+}
+
+template <bool ROPE>
+__global__ __launch_bounds__(128) void qkv_norm_rope_token_kernel(
+    uint16_t* __restrict__ q, uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ pos, uint32_t nq, uint32_t nkv, uint32_t q_ld, uint32_t k_ld,
+    uint32_t v_ld, float eps, float q_mult, uint32_t rot, int den, float theta, float rscale,
+    uint32_t n_pos, uint32_t m_rows, const int32_t* __restrict__ slot, uint8_t* __restrict__ kvc,
+    uint32_t n_slot, uint32_t block_size, uint32_t n_blocks) {
+    constexpr uint32_t HD = 128, NW = HD / kWave;
+    constexpr size_t ROW = 2 * HD + 4;
+    const uint32_t m = blockIdx.x, lane = threadIdx.x & 31u, c0 = lane * 4u;
+    if (m >= m_rows) return;
+    const bool turn = ROPE && m < n_pos;
+    float co[4], si[4];
+    if (turn) {
+        const float p0 = (float)pos[m] / (rscale != 0.0f ? rscale : 1.0f);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t t = (lane & 15u) * 4u + j;
+            const float inv = 1.0f / powf(theta, (float)(2 * t) / (float)den);
+            sincosf(p0 * inv, &si[j], &co[j]);
+        }
+    }
+    size_t base = 0;
+    bool put = false;
+    if (m < n_slot) {
+        const int32_t sl = slot[m];
+        if (sl >= 0 && (uint32_t)sl / block_size < n_blocks) {
+            put = true;
+            base = ((size_t)((uint32_t)sl / block_size) * nkv * block_size +
+                    (size_t)((uint32_t)sl % block_size)) * ROW;
+        }
+    }
+    const size_t head_step = (size_t)block_size * ROW;
+    for (uint32_t hh = threadIdx.x >> 5; hh < nq + 2u * nkv; hh += NW) {
+        float x[4];
+        if (hh >= nq + nkv) {
+            if (!put) break;
+            const uint32_t h = hh - nq - nkv;
+            qp_load(v + (size_t)m * v_ld + (size_t)h * HD, c0, x);
+            uint8_t* const r0 = kvc + base + (size_t)h * head_step;
+            qp_put(r0 + HD, (uint16_t*)(r0 + 2 * HD + 2), x, lane);
+            continue;
+        }
+        const bool isq = hh < nq;
+        const uint32_t h = isq ? hh : hh - nq;
+        uint16_t* const xr = isq ? q + (size_t)m * q_ld + (size_t)h * HD : k + (size_t)m * k_ld + (size_t)h * HD;
+        qp_load(xr, c0, x);
+        float a[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            a[j] = x[j] * x[j];
+            a[j] += qp_xor<4>(a[j]);
+            a[j] += qp_xor<2>(a[j]);
+            a[j] += qp_xor<1>(a[j]);
+        }
+        const float g = (a[0] + a[2]) + (a[1] + a[3]);
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            ss += __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(g), 8 * i));
+        const float s = rsqrtf(ss / (float)HD + eps), mult = isq ? q_mult : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            x[j] = __uint_as_float(bf16_hi_rne_nan(x[j] * s * 1.0f * mult) & 0xffff0000u);
+        if (turn) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float o = qp_xor16(x[j]);
+                const float y = lane < 16u ? x[j] * co[j] - o * si[j] : o * si[j] + x[j] * co[j];
+                x[j] = __uint_as_float(bf16_hi_rne_nan(y) & 0xffff0000u);
+            }
+        }
+        *(uint2*)(xr + c0) = make_uint2(bf16_pack_hi(__float_as_uint(x[0]), __float_as_uint(x[1])),
+                                        bf16_pack_hi(__float_as_uint(x[2]), __float_as_uint(x[3])));
+        if (!isq && put) {
+            uint8_t* const r0 = kvc + base + (size_t)h * head_step;
+            qp_put(r0, (uint16_t*)(r0 + 2 * HD), x, lane);
+        }
+    }
+}
+
 }  // namespace
 
 enum { QN_Q = 0, QN_K, QN_V, QN_POS, QN_QW, QN_KW, QN_SLOT, QN_CACHE };
@@ -296,6 +421,23 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
         } else {
             return GEN_NO(RAD_E_DTYPE);
         }
+    }
+
+    /* Many rows over the int8 cache: one block a token (qkv_norm_rope_token_kernel), the same bytes. */
+    static const bool token_form = [] { const char* e = getenv("RADIANCE_QKV_TOKEN"); return !(e && e[0] == '0'); }();
+    const bool al8 = !(((uintptr_t)(nq ? gen_p(q) : nullptr) | (uintptr_t)gen_p(k) | (uintptr_t)gen_p(v)) & 7u) &&
+                     !((q_ld | k_ld | v_ld) & 3);
+    if (token_form && kvw == 3 && hd == 128 && !qw && !vk && !vn && M > 64 && al8 && yarn.factor == 0.0f &&
+        (rot == 0 || rot == hd)) {
+        const dim3 g((uint32_t)gen_cliff_rows((uint32_t)M, 1u, 4u));
+#define GEN_QNR_TOK(R)                                                                                  \
+    GEN_EMIT(stream, (qkv_norm_rope_token_kernel<R>), g, dim3(128), 0, (uint16_t*)(nq ? gen_wp(q) : nullptr), \
+             (uint16_t*)gen_wp(k), (const uint16_t*)gen_p(v), (const int32_t*)(ps ? gen_p(ps) : nullptr), \
+             (uint32_t)nq, (uint32_t)nkv, (uint32_t)q_ld, (uint32_t)k_ld, (uint32_t)v_ld, eps, q_mult,    \
+             (uint32_t)rot_l, (int)den, theta, rsc, (uint32_t)Mp, (uint32_t)M, (const int32_t*)gen_p(sm), \
+             (uint8_t*)gen_wp(kv), (uint32_t)nslot, (uint32_t)bs, (uint32_t)nblk)
+        return rot > 0 ? GEN_QNR_TOK(true) : GEN_QNR_TOK(false);
+#undef GEN_QNR_TOK
     }
 
 #define GEN_QNR_T(HD, WF, VK, KV) emit_rc = chain ? GEN_QNR_C(HD, WF, VK, KV, true) : GEN_QNR_C(HD, WF, VK, KV, false)

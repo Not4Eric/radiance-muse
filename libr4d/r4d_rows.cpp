@@ -708,6 +708,18 @@ static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* Muse Glimmer's sliding-window layers at decode and verify heights: head_dim 128, 16 queries per kv
+ * head (32 over 2), window 2048 (r4d_attn_paged_h128_gqa16w.hip). Decode is q_len <= 16 (q_len*gqa
+ * <= 256, sixteen waves: a DFlash2 verify of 15 drafts); longer queries stay on the windowed kernel
+ * (attn_window_h128_gqa16_*, R4D_PRIO_ATTN_WINDOW), which these rows rank above. */
+static const RadConstraint cAttnDecodeH128Gqa16wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa16wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Head_dim 128, 3 queries per kv head (NemoChonk DFlash2: 24 over 8, 4x sliding 4096 + 1x full).
  * Decode covers q_len * 3 <= 64 (q_len <= 21); window >= 0 covers both sliding and full layers. */
 static const RadConstraint cAttnDecodeH128Gqa3I8[] = {
@@ -2144,6 +2156,11 @@ static const RadConstraint cGemmNtQGatedIqr[] = {
     C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
+/* The same fold past the narrow tiles: the prefill's, at one activation scale a token. */
+static const RadConstraint cGemmNtQGatedIqrTiled[] = {
+    C_GE("M", 65), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
 static const RadConstraint cGemmNtQGatedI8[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
@@ -2170,6 +2187,9 @@ static const RadConstraint cQuantActFp8G32[] = {
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
  * butterfly, matching no rotated weight block). */
+static const RadConstraint cNormJunction[] = {
+    C_DIV("n", 256), C_LE("n", 6656), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cHadQuantActFp8[] = {
     C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
@@ -3619,6 +3639,18 @@ ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa16w_i8", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 1 from the launch argument",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa16wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16w_i8, r4d_rad_attn_decode_h128_gqa16w_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa16w_bf16kv", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 1 from the launch argument",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa16wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16w_bf16, r4d_rad_attn_decode_h128_gqa16w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
 { "attn_prefill_h128_gqa3_i8", "attn_paged", "attn",
   "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
@@ -5405,6 +5437,12 @@ ROW_DEV_NOTUNE("gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
     "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes (as gemm_iqr_nt_m64), and the QUANTISER's outputs: int8 codes of the rotated product, an f32 scale per (row, 128 columns) and an optional bf16 product. Byte-identical to gemm_iqr_nt_m64 followed by gated_had_quant_i8g",
     R4D_PRIO_ONLY, cGemmNtQGatedIqr, r4d_rad_gemm_iqr_gated, r4d_rad_gemm_iqr_gated_scratch, r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr, r4d_fuse_gemm_nt_q_gated_iqr),
 
+ROW_DEV_NOTUNE("gemm_iqr_gated_tiled", "gemm_nt_q_gated", "gemm",
+    "the prefill form of gemm_iqr_gated: the weight decoded a slice at a time into the scratch, the activation rescaled to one scale a token, and silu(gate) * up, its rotation and its int8 codes in the epilogue of a 128-channel by 128-token block, so the [M, 2n] bf16 plane is never written",
+    "M >= 65; K a multiple of 256; N a multiple of 256, and of a trellis's run; act silu; a weight under one f32 scale a row, gate rows then up rows",
+    "as gemm_iqr_gated, within the rescaling to one activation scale a token (r4d_gemm_i8_token.h)",
+    R4D_PRIO_ONLY, cGemmNtQGatedIqrTiled, r4d_rad_gemm_iqr_gated_tiled, r4d_rad_gemm_iqr_gated_tiled_scratch, r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr),
+
 ROW_DEV_NOTUNE("gemm_iqr_tiled", "gemm_nt_q", "gemm",
     "the prefill GEMM over an IQR weight: the call decodes the weight's codes into the int8 fragment plane in its scratch, once, and runs gemm_i8a8_tiled (or its rb8 / rb32 fold on a tcq_rb trellis) over it",
     "any M; K a multiple of 256 and N of 128",
@@ -5788,6 +5826,12 @@ ROW_DEV_NOTUNE("rmsnorm_had_quant_i8g", "rmsnorm_had_quant_i8g", "quant",
     "n a multiple of 128 -- a rotation block cannot straddle the end of a row; one workgroup per row and two passes over it, as rmsnorm_quant_fp8; the gain is f32 or bf16; group 128, both the rotation width and the scale's block width; an optional residual may ALIAS out_bf16",
     "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional bf16 out that receives the UNROTATED norm output; the codes are taken over the rotated BF16-ROUNDED norm output, byte-identical to rmsnorm + had_quant_act_i8g",
     R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_rmsnorm_had_quant_i8g),
+
+ROW_DEV_NOTUNE("rmsnorm_post_had_quant_i8g", "rmsnorm_post_had_quant_i8g", "quant",
+    "a branch's post-norm, its residual add, the next pre-norm, the 128-wide Hadamard and the per-(row, 128) int8 quantiser in one pass that keeps the row in registers",
+    "n a multiple of 256 up to 6656; group 128; both gains f32 or both bf16; residual and w_post required, no out_bf16",
+    "bf16 in, int8 out with an f32 scale per (row, 128 columns); rmsnorm(w_post) + add + rmsnorm_had_quant_i8g with its own order of the sums of squares",
+    R4D_PRIO_ONLY, cNormJunction, r4d_rad_rmsnorm_post_had_quant_i8g),
 
 ROW_DEV_NOTUNE("rmsnorm_had_quant_iq8r", "rmsnorm_had_quant_i8g", "quant",
     "rmsnorm_had_quant_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair",
@@ -6856,7 +6900,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
         /* the decode tail: the embedding, the sampled rows' gather, the lm_head's WMMA pass (the
          * matvec below three rows stays plain) and the soft-cap */
-        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8",
+        "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_i8", "logits_gemm_iqr",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
@@ -6898,7 +6942,7 @@ extern "C" int rad_kernel_chain(int i) {
          * -3.5 to -4.1 % a step with the activation quantiser below). had_quant_act_i8g stays
          * out: Flash-Next reads it 193 times a pass, and chained it measured +1 % a step at eight
          * streams. */
-        "rmsnorm_had_quant_i8g",
+        "rmsnorm_had_quant_i8g", "rmsnorm_post_had_quant_i8g",
         "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
         "qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store_i6r",
         /* ...and those layers' decode attention and its merge at Flash-Next's two geometries,
@@ -6954,6 +6998,8 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
         "attn_window_h128_gqa16_bf16kv", "attn_window_h128_gqa16_i8kv",
         "attn_decode_h128_gqa16_bf16kv", "attn_decode_h128_gqa16_i8",
+        /* ...and the sliding layers' decode and verify at the same geometry (Muse Glimmer) */
+        "attn_decode_h128_gqa16w_bf16kv", "attn_decode_h128_gqa16w_i8",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have

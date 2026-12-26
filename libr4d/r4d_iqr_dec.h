@@ -95,6 +95,15 @@ typedef __attribute__((address_space(1))) const r4d_iqr_u2v* r4d_iqr_gu2;
 typedef __attribute__((address_space(1))) const r4d_iqr_u3v* r4d_iqr_gu3;
 typedef __attribute__((address_space(1))) const r4d_iqr_u4v* r4d_iqr_gu4;
 
+/* A wave-uniform address the compiler may not fold into a lane's offset: a load at it plus the
+ * offset then takes the SGPR base and one 32-bit VGPR, where the sum would be a 64-bit
+ * multiply-add a load in every lane. The operand must be uniform. */
+template <class T>
+__device__ __forceinline__ const T* scalar_base(const T* p) {
+    asm("" : "+s"(p));
+    return p;
+}
+
 template <uint32_t N>
 __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
 #pragma unroll
@@ -270,10 +279,13 @@ struct Dec {
         }
     }
 
+    /* UNI: rt and kb are the wave's (scalar_base). */
+    template <bool UNI = false>
     __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
+        if constexpr (UNI) unit = scalar_base(unit);
         if constexpr (ALIGNED) {
             load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
         } else {
@@ -290,8 +302,9 @@ struct Dec {
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
-            const r4d_iqr_gu32 up = (r4d_iqr_gu32)(c.W + ((size_t)rp * c.nkb + kb) * ub +
-                                                   (size_t)lane * (LANE_BITS / 8u));
+            const uint8_t* above = c.W + ((size_t)rp * c.nkb + kb) * ub;
+            if constexpr (UNI) above = scalar_base(above);
+            const r4d_iqr_gu32 up = (r4d_iqr_gu32)(above + (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
         } else {
@@ -306,6 +319,17 @@ struct Dec {
         A  = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
         Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
     }
+    /* A row's four values from their hashes: the byte sums of two land in the two halves of one
+     * dword (v_sad_u8, v_sad_hi_u8), 130 = -126 mod 256 in each for the signed value, and one
+     * v_perm takes the low bytes of both dwords' halves. A dot a value and three permutes of it are
+     * seven instructions where this is five, and the unpack is most of a narrow GEMM's cycles. */
+    template <bool UNS>
+    __device__ static uint32_t pack_sums(const uint32_t (&h)[4]) {
+        constexpr uint32_t K = UNS ? 0u : 0x00820082u;
+        const uint32_t p02 = __builtin_amdgcn_sad_hi_u8(h[2], 0u, __builtin_amdgcn_sad_u8(h[0], 0u, K));
+        const uint32_t p13 = __builtin_amdgcn_sad_hi_u8(h[3], 0u, __builtin_amdgcn_sad_u8(h[1], 0u, K));
+        return __builtin_amdgcn_perm(p13, p02, 0x06020400u);
+    }
     template <bool UNS = false>
     __device__ static void rows_mad(const Raw& r, uint32_t A, uint32_t Bc, uint32_t (&w)[16]) {
         static_assert(TR && MAD && F::LRB == 0, "rows_mad: computed trellis under one scale a row");
@@ -314,14 +338,19 @@ struct Dec {
         mids(cw, mw);
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) {
+            uint32_t h[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e)
+                h[e] = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+#ifdef R4D_IQR_DOT_PACK   /* the form before pack_sums, for timing against it */
             uint32_t v[4];
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) {
-                const uint32_t h = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
-                v[e] = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h, false, 0x01010101,
-                                                         UNS ? 0 : -126, false);
-            }
+            for (uint32_t e = 0; e < 4; ++e)
+                v[e] = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h[e], false, 0x01010101, UNS ? 0 : -126, false);
             w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+#else
+            w[15u - q] = pack_sums<UNS>(h);
+#endif
         }
     }
 

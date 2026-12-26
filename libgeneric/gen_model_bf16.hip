@@ -508,22 +508,23 @@ __global__ __launch_bounds__(kThreads) void logit_softcap_kernel(
     if constexpr (CH::on) gen_chain_done();
 }
 
-template <bool CONTIG, class CH = GenUnchained>
+/* A block owns columns of one row: `per` blocks a row, so an element's place takes one 32-bit division
+ * a block. Indexing the plane flat took two 64-bit divisions an element, 300 us for the sixteen rows of
+ * a 200k vocabulary where the memory traffic is 40. */
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void logit_softcap_f32_vec4_kernel(
-    const float4* x, float4* y, uint32_t M, uint32_t n4,
+    const float4* x, float4* y, uint32_t per, uint32_t n4,
     uint32_t x_ld4, uint32_t y_ld4, float cap, float inv_cap) {
     if constexpr (CH::on) gen_chain_wait_vec();
-    const size_t tid0 = (size_t)blockIdx.x * kThreads + (size_t)threadIdx.x;
-    const size_t stride = (size_t)gridDim.x * kThreads;
-    const size_t total = (size_t)M * (size_t)n4;
-    for (size_t idx = tid0; idx < total; idx += stride) {
-        const size_t o = CONTIG ? idx : ((idx / n4) * (size_t)x_ld4 + (idx % n4));
-        const size_t d = CONTIG ? idx : ((idx / n4) * (size_t)y_ld4 + (idx % n4));
-        const float4 v = x[o];
-        y[d] = make_float4(cap * softcap_fast_tanh(v.x * inv_cap),
-                           cap * softcap_fast_tanh(v.y * inv_cap),
-                           cap * softcap_fast_tanh(v.z * inv_cap),
-                           cap * softcap_fast_tanh(v.w * inv_cap));
+    const uint32_t m = blockIdx.x / per, b = blockIdx.x - m * per;
+    const float4* const xr = x + (size_t)m * x_ld4;
+    float4* const yr = y + (size_t)m * y_ld4;
+    for (uint32_t c = b * kThreads + threadIdx.x; c < n4; c += per * kThreads) {
+        const float4 v = xr[c];
+        yr[c] = make_float4(cap * softcap_fast_tanh(v.x * inv_cap),
+                            cap * softcap_fast_tanh(v.y * inv_cap),
+                            cap * softcap_fast_tanh(v.z * inv_cap),
+                            cap * softcap_fast_tanh(v.w * inv_cap));
     }
     if constexpr (CH::on) gen_chain_done();
 }
@@ -996,25 +997,12 @@ static int logit_softcap_emit(long x, long y, int M, int n, float cap, int x_ld,
         if ((n & 3) == 0 && (x_ld & 3) == 0 && (y_ld & 3) == 0 &&
             (((uintptr_t)x | (uintptr_t)y) & 15u) == 0) {
             const uint32_t n4 = (uint32_t)(n >> 2);
-            const size_t total = (size_t)M * (size_t)n4;
-            uint32_t blks = (uint32_t)((total + (size_t)kThreads * 4u - 1u) / ((size_t)kThreads * 4u));
-            if (blks < 1u) blks = 1u;
-            if (blks > 64u) blks = 64u;
-            const bool contig = (x_ld == n && y_ld == n);
-            if (contig) {
-                auto* kern = chain ? logit_softcap_f32_vec4_kernel<true, r4dchain>
-                                   : logit_softcap_f32_vec4_kernel<true, GenUnchained>;
-                return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern, dim3(blks),
-                                        dim3(kThreads), 0, (const float4*)x, (float4*)y,
-                                        (uint32_t)M, n4, (uint32_t)(x_ld >> 2),
-                                        (uint32_t)(y_ld >> 2), cap, inv_cap));
-            }
-            auto* kern = chain ? logit_softcap_f32_vec4_kernel<false, r4dchain>
-                               : logit_softcap_f32_vec4_kernel<false, GenUnchained>;
-            return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern, dim3(blks),
-                                    dim3(kThreads), 0, (const float4*)x, (float4*)y,
-                                    (uint32_t)M, n4, (uint32_t)(x_ld >> 2),
-                                    (uint32_t)(y_ld >> 2), cap, inv_cap));
+            const uint32_t per = std::max(1u, (n4 + kThreads * 4u - 1u) / (kThreads * 4u));
+            auto* kern = chain ? logit_softcap_f32_vec4_kernel<r4dchain>
+                               : logit_softcap_f32_vec4_kernel<GenUnchained>;
+            return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern, dim3((uint32_t)M * per),
+                                    dim3(kThreads), 0, (const float4*)x, (float4*)y, per, n4,
+                                    (uint32_t)(x_ld >> 2), (uint32_t)(y_ld >> 2), cap, inv_cap));
         }
     }
     auto* kern = chain ? logit_softcap_kernel<T, r4dchain> : logit_softcap_kernel<T, GenUnchained>;

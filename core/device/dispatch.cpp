@@ -1061,6 +1061,13 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * 32), 160 MiB, over the measured. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
+    /* RADIANCE_QUEUE_SCRATCH_MIB=N: the reserve in MiB, 0 where no kernel the model dispatches has a
+     * private segment (the AQL backend names each one that has: "private segment"). */
+    if (const char* e = std::getenv("RADIANCE_QUEUE_SCRATCH_MIB")) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end != e && !*end && v >= 0) return (int64_t)v << 20;
+    }
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
 

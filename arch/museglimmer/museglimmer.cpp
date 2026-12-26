@@ -86,6 +86,17 @@ struct MuseJunction {
         x = x_; res = res_; w = w_; wp = wp_; q8 = into.q8; s8 = into.s8;
         if (!x || !res || !w || !wp || !q8 || !s8 || max_rows < 1) return RAD_OK;
         const int64_t band = std::min<int64_t>(g.max_tok, max_rows);
+        if (g.world == 1) {   /* the same junction with no all-reduce in front, at group 128 */
+            if (!rad_op_declared(b, "rmsnorm_post_had_quant_i8g")) return RAD_OK;
+            op = RAD_OP_OPT(b, "rmsnorm_post_had_quant_i8g",
+                            RAD_PARAMS(RAD_RANGE("M", 1, band), RAD_INT("n", g.n_embd),
+                                       RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
+                                       RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype),
+                                       RAD_F64("wadd", 1.0)),
+                            RAD_WEIGHTS(w, wp));
+            if (op) { rw(b, op, {x, res}, {x, res, q8, s8}); hi = band; }
+            return RAD_OK;
+        }
         if (!rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) return RAD_OK;
         const RadParam p[] = {
             RAD_RANGE("M", 1, band), RAD_INT("n", g.n_embd),
@@ -147,7 +158,12 @@ struct Layer {
     LinearQ    rq, rgate, rk, rv, ro, rgu, rdown;
     NormQuant nq_attn, nq_ffn;
     GateQuant gq_ffn;
+    /* gate_up with gq_ffn's pass in its epilogue: to `gated_rows` rows (the decode's), and past 64
+     * (the prefill's, Model::pf_gated). Between them the pair. */
+    rad_op op_gated = 0, op_gated_pf = 0;
+    int64_t gated_rows = 0;
     MuseJunction j_am, j_ma;
+    rad_op op_gate_q = 0;   /* sigmoid(gate) * attention straight into o_proj's int8 pair */
     /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
      * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
      * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
@@ -188,6 +204,7 @@ struct Model {
      * at group 128. Every other trunk linear is the same family at the same group or plain bf16. */
     bool   rotated_i8 = false, iq8r = false, iqr_v4 = false;
     bool   fuse_junc = false;
+    bool   pf_gated = false;   /* every layer has op_gated_pf, so b_gu holds 64 rows */
     int64_t rot_group = RAD_SCALE_GROUP;
     ActQ a_h{}, a_attn{}, a_ffn{};
 
@@ -210,6 +227,7 @@ struct Model {
     Dflash2     df2{};
     Dflash2::Wire df2w{};
     MuseTaps    taps{};
+    bool        taps_probed = false;   /* the drafter's fc is mapped (Dflash2::probe_i8) */
     rad_kvgroup kv_draft = 0;
 
     std::vector<Layer> layers;
@@ -437,8 +455,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_k    = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, kv_dim});
     m.b_v    = decl_b(b, nm.f("attn_v"),   g.act_dtype, {g.max_tok, kv_dim});
     m.b_attn = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
-    m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
-    m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
+    /* The prefill's gated fold leaves the bf16 gate_up plane to the pair's band, 17 to 64 rows, and
+     * the bf16 product to nothing; at 2048 rows they are the arena's largest buffers. It needs every
+     * layer's gate_up under one f32 scale a row, fed by the norm's codes and feeding down_proj's.
+     * RADIANCE_MUSE_PF_GATED=0 keeps the pair. */
+    {
+        const char* e = std::getenv("RADIANCE_MUSE_PF_GATED");
+        m.pf_gated = m.rotated_i8 && m.iqr_v4 && m.rot_group == 128 && g.world == 1 && !m.calib.on &&
+                     g.max_tok > 64 && !(e && e[0] == '0') &&
+                     rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
+                     rad_op_declared(b, "gated_had_quant_i8g") && rad_op_declared(b, "gemm_nt_q_gated");
+        for (int l = 0; l < g.n_layer && m.pf_gated; ++l)
+            for (const int ti : { 5, 6 }) {
+                RAD_ARCH_TRY(premap(l, ti));
+                RadEncoding en{};
+                m.pf_gated = m.pf_gated && weight_enc(b, nm.f("blk.%d.%s.weight", l, kTrunkLinear[ti]), &en) &&
+                             linear_w8h_mad(en) && (ti == 6 || linear_w8h_rowf(en));
+            }
+    }
+    m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {m.pf_gated ? 64 : g.max_tok, 2 * g.n_ff});
+    m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {m.pf_gated ? 1 : g.max_tok, g.n_ff});
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
      * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
      * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
@@ -449,6 +485,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_attn.x = m.b_attn;
         RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "attn_out", q_dim, 0, true, false,
                                          m.rot_group));
+        /* o_proj's pair straight from the gated product, where every layer's o_proj reads one
+         * (RADIANCE_MUSE_GATE_Q=0: the product as bf16, then the quantiser). */
+        const char* const gqe = std::getenv("RADIANCE_MUSE_GATE_Q");
+        bool gate_q = m.iqr_v4 && m.rot_group == 128 && g.world == 1 && !m.calib.on &&
+                      !(gqe && gqe[0] == '0') && rad_op_declared(b, "gate_had_quant_i8g");
+        for (int l = 0; l < g.n_layer && gate_q; ++l) {
+            RAD_ARCH_TRY(premap(l, 4));
+            RadEncoding en{};
+            gate_q = weight_enc(b, nm.f("blk.%d.%s.weight", l, kTrunkLinear[4]), &en) && linear_w8h_mad(en);
+        }
+        m.a_attn.q8_fed = m.a_attn.q8_rot = gate_q;
         m.a_ffn.x = m.b_ffn;
         RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, true, false, m.rot_group));
         m.a_ffn.q8_fed = m.a_ffn.q8_rot = rad_op_declared(b, "gated_had_quant_i8g") != 0;
@@ -461,7 +508,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the drafter's taps, declared before the trunk's layers: the buffer planner takes
      * lifetimes in declaration order (see the bf16 plugin's note). */
     if (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0) {
-        RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
+        /* A rotated int8 DFlash2 reads the taps as codes alone (RADIANCE_MUSE_TAP_Q8=0: as bf16). */
+        const char* e = std::getenv("RADIANCE_MUSE_TAP_Q8");
+        bool    df_i8 = false;
+        int64_t df_g8 = RAD_SCALE_GROUP;
+        if (muse_draft_is_dflash2(meta) && !(e && e[0] == '0') && rad_op_declared(b, "had_quant_act_i8g")) {
+            RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &df_i8, &df_g8));
+            m.taps_probed = true;
+        }
+        if (df_i8 && g.n_embd % df_g8 == 0)
+            RAD_ARCH_TRY(m.taps.declare_pair(b, nm, g, g.max_tok, m.b_x, df_g8));
+        else
+            RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
         if (m.taps.n <= 0) {
             fprintf(stderr, "radiance: museglimmer: the container carries a drafter whose "
                             "draft.target_layer_ids name no layer of this %lld-layer trunk\n",
@@ -531,7 +589,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           std::initializer_list<const char*> src, int64_t n_out, int64_t n_in,
                           int shard, const ActQ& a, rad_buf y,
                           std::initializer_list<int64_t> parts,
-                          int64_t span_lo = 0, int64_t span_hi = 0) -> int {
+                          int64_t span_lo = 0, int64_t span_hi = 0, int64_t rows = 0) -> int {
         if (!L.mapped) RAD_ARCH_TRY(L.probe(b, nm, g, base, src));
         const char* wn = nm.f("%s.weight", base);
         RadEncoding e{};
@@ -549,7 +607,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group);
             return RAD_E_DTYPE;
         }
-        return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, 0,
+        return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, rows,
                          parts, span_lo, span_hi);
     };
     /* Which of layer l's linears are rotated: in a rotated trunk every linear but a plain bf16 one
@@ -764,15 +822,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
-        /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
-        if (rad_op_declared(b, "act_mul")) {
+        /* out = attn * sigmoid(gate): into o_proj's codes in one launch where its pair is fed so
+         * (ActQ::q8_fed), else fused act_mul when declared, otherwise sigmoid + mul. */
+        if (m.a_attn.q8_fed) {
+            lay.op_gate_q = rw(b, RAD_OP(b, "gate_had_quant_i8g",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                               RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype),
+                                               RAD_STR("act", "sigmoid")),
+                                    RAD_NOWEIGHTS),
+                               {m.b_gate, m.b_attn}, {m.a_attn.q8, m.a_attn.s8});
+            if (!lay.op_gate_q) return RAD_E_UNSUPPORTED;
+        } else if (rad_op_declared(b, "act_mul")) {
             lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
                                              RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
                                   RAD_NOWEIGHTS),
                                  {m.b_gate, m.b_attn}, {m.b_attn});
         }
-        if (!lay.op_gate_mul) {
+        if (!lay.op_gate_mul && !lay.op_gate_q) {
             lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                            RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -829,7 +896,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.rot & kRotGU) {
             RAD_ARCH_TRY(rot_linear(l, lay.rgu, nm.f("blk.%d.ffn_gate_up", (int)l),
                                     {src_gate_ff, src_up}, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW,
-                                    m.a_h, m.b_gu, {g.n_ff, g.n_ff}, ff_lo, ff_hi));
+                                    m.a_h, m.b_gu, {g.n_ff, g.n_ff}, ff_lo, ff_hi,
+                                    m.pf_gated ? 64 : 0));
         } else {
             RAD_ARCH_TRY(plain_linear(lay, 5, lay.lgu, nm.f("blk.%d.ffn_gate_up", l),
                                       {src_gate_ff, src_up}, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW,
@@ -841,14 +909,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
         if ((lay.rot & kRotDown) && m.a_ffn.q8_fed)
-            RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
-                                            m.calib.records(l)));
+            RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu",
+                                            m.pf_gated ? 64 : 0, m.calib.records(l)));
         else
             lay.op_act = rw(b, RAD_OP(b, "silu_mul",
                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_gu}, {m.b_ffn});
+        /* Both as one GEMM past 64 rows. To 16 rows the pair is faster on an RX 9070 XT (30.0 ms a
+         * verify step against 30.6 fused): RADIANCE_MUSE_GATED=1 asks for the fold there too. */
+        const char* const fold = std::getenv("RADIANCE_MUSE_GATED");
+        if ((lay.rot & kRotGU) && (lay.rot & kRotDown) && m.iqr_v4 && m.rot_group == 128 && m.a_h.q8_fed &&
+            m.a_ffn.q8_fed && g.world == 1 && !m.calib.records(l) && fold && fold[0] == '1')
+            lay.op_gated = decl_gated_fold_iqr(b, g.max_tok, lay.rgu.N, lay.rgu.K, lay.rgu.w, lay.rgu.ws,
+                                               {m.a_h.q8, m.a_h.s8}, {m.a_ffn.q8, m.a_ffn.s8},
+                                               &lay.gated_rows);
+        if (m.pf_gated) {
+            lay.op_gated_pf = rw(b, RAD_OP(b, "gemm_nt_q_gated",
+                                     RAD_PARAMS(RAD_RANGE("M", 65, g.max_tok), RAD_INT("N", lay.rgu.N),
+                                                RAD_INT("K", lay.rgu.K), RAD_INT("group", RAD_SCALE_GROUP),
+                                                RAD_STR("dtype", "i8a8h"), RAD_STR("act", "silu")),
+                                     RAD_WEIGHTS(lay.rgu.w, lay.rgu.ws)),
+                                 {m.a_h.q8, m.a_h.s8}, {m.a_ffn.q8, m.a_ffn.s8});
+            if (!lay.op_gated_pf) return RAD_E_UNSUPPORTED;
+        }
         if (lay.rot & kRotDown) {
             RAD_ARCH_TRY(rot_linear(l, lay.rdown, nm.f("blk.%d.ffn_down", (int)l), {src_down},
                                     g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}, ff_lo,
@@ -900,10 +985,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * junctions (the last layer feeds the plain-gain final norm, wadd=0). MuseJunction passes
      * out_bf16 = RAD_NONE, so j_am requires a rotated gate_up and j_ma requires all four of the
      * next layer's attention input projections (q, gate, k, v) to be rotated. Disabled during calib. */
-    if (m.iq8r && m.rotated_i8 && m.rot_group == 256 && m.a_h.q8_fed &&
-        (g.world == 2 || g.world == 4) && g.wire_exact && !m.calib.on &&
-        g.n_embd % 256 == 0 && g.n_embd <= 28672 &&
-        rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+    const char* const junc_env = std::getenv("RADIANCE_MUSE_JUNCTION");   /* 0: one card's separate ops */
+    const bool junc_one = m.iqr_v4 && m.rot_group == 128 && g.world == 1 && g.n_embd <= 6656 &&
+                          !(junc_env && junc_env[0] == '0') &&
+                          rad_op_declared(b, "rmsnorm_post_had_quant_i8g");
+    if (m.rotated_i8 && m.a_h.q8_fed && !m.calib.on && g.n_embd % 256 == 0 &&
+        (junc_one || (m.iq8r && m.rot_group == 256 && (g.world == 2 || g.world == 4) &&
+                      g.wire_exact && g.n_embd <= 28672 &&
+                      rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")))) {
         const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 32) : g.max_tok;
         const bool allow_sp = (g.world == 4);
         bool ok = true, any = false;
@@ -1013,6 +1102,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.n_taps       = m.taps.n;
             o.prefetch     = (int64_t)12 << 20;
             o.src_buf      = m.taps.src;
+            o.src_q8       = m.taps.q8;
+            o.src_s8       = m.taps.s8;
+            o.src_group    = m.taps.grp;
+            o.fc_mapped    = m.taps_probed;
             o.tok_embd     = m.w_tok;
             o.head_w       = m.w_lm_head;
             o.kv_repl_ok   = true;
@@ -1172,7 +1265,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        if (l.op_gate_q) {
+            RAD_ISSUE_N(c, l.op_gate_q, T, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.a_attn.q8, T),
+                        brows(m.a_attn.s8, T), RAD_NONE);
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
@@ -1193,10 +1289,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
-        else                l.lgu.step(c, m.b_h, m.b_gu, T);
-        if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
-        else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+        const rad_op gated = l.op_gated && T <= l.gated_rows ? l.op_gated : T > 64 ? l.op_gated_pf : 0;
+        if (gated) {
+            RAD_ISSUE_N(c, gated, T, brows(m.a_h.q8, T), brows(m.a_h.s8, T), RAD_W(l.rgu.w),
+                        RAD_W(l.rgu.ws), brows(m.a_ffn.q8, T), brows(m.a_ffn.s8, T), RAD_NONE);
+        } else {
+            if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
+            else                l.lgu.step(c, m.b_h, m.b_gu, T);
+            if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+            else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+        }
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);

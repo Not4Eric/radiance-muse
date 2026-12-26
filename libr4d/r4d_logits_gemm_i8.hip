@@ -126,6 +126,26 @@ __device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uin
         return make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
+/* A staging unit as it is stored, and as sixteen int8 codes: at four bits the two halves of each
+ * stored byte go through the table four at a time and are interleaved after it. */
+template <uint32_t TB> struct LmRaw { typedef uint4 type; };
+template <> struct LmRaw<4> { typedef uint2 type; };
+template <uint32_t TB>
+__device__ __forceinline__ uint4 lm_expand(typename LmRaw<TB>::type u, const uint32_t (&tv)[16]) {
+    if constexpr (TB == 4) {
+        const uint32_t d[2] = { u.x, u.y };
+        uint32_t o[4];
+#pragma unroll
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t e = lm_lookup4<4>(d[i] & 0x0F0F0F0Fu, tv), f = lm_lookup4<4>((d[i] >> 4) & 0x0F0F0F0Fu, tv);
+            o[2 * i]     = __builtin_amdgcn_perm(f, e, 0x05010400u);
+            o[2 * i + 1] = __builtin_amdgcn_perm(f, e, 0x07030602u);
+        }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    } else {
+        return u;
+    }
+}
 /* One code's value, for a ragged tail. */
 template <uint32_t TB>
 __device__ __forceinline__ float lm_code1(const uint8_t* __restrict__ row, uint32_t c,
@@ -400,7 +420,7 @@ template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
 __device__ __forceinline__ void lm_wmma_body(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, uint32_t a_ld,
     float* __restrict__ C, uint32_t c_ld,
-    uint32_t rows, uint32_t cols, uint32_t w_ld, uint32_t m_real) {
+    uint32_t rows, uint32_t cols, uint32_t w_ld, uint32_t m_real, uint32_t b0, uint32_t nb) {
     constexpr uint32_t kFK    = FKB * kBlock;              /* K a staging round */
     /* Weight rows a workgroup covers: 16 a wave, the waves split into MH halves along M that share
      * the staged tile (MH = 2: 64 rows, each half four 16-row activation tiles). */
@@ -410,7 +430,8 @@ __device__ __forceinline__ void lm_wmma_body(
     constexpr uint32_t kWUnits = kRows * (kFK / 16u);      /* 16-byte staging units, weight */
     constexpr uint32_t kWIters = kWUnits / kDenseThreads;
     constexpr bool     kPre    = MT <= 3u;                  /* activation a K step ahead, below */
-    constexpr bool     kPreW   = (TB == 0u && MT == 1u && FKB == 2u && MH == 1u);
+    constexpr bool     kPreW   = ((TB == 0u || TB == 4u) && MT == 1u && FKB == 2u && MH == 1u);
+    typedef typename LmRaw<TB>::type raw_t;
 
     __shared__ __align__(16) uint8_t s_w[kRows * kFK];
 
@@ -424,7 +445,7 @@ __device__ __forceinline__ void lm_wmma_body(
     uint32_t tv[16];
     lm_table<TB>(W, rows, w_ld, tv);
 
-    for (uint32_t base = (uint32_t)blockIdx.x * kRows; base < rows; base += gridDim.x * kRows) {
+    for (uint32_t base = (b0 + (uint32_t)blockIdx.x) * kRows; base < rows; base += nb * kRows) {
         /* Clamped, not skipped: a tail workgroup recomputes the last row; the store drops it. */
         const uint32_t n   = base + wn * 16u + c;
         const uint32_t nc  = (n < rows) ? n : (rows - 1u);
@@ -441,18 +462,19 @@ __device__ __forceinline__ void lm_wmma_body(
 #pragma unroll
         for (uint32_t t = 0; t < MT; ++t) acc[t] = (f8v)(0.0f);
 
-        [[maybe_unused]] uint4 wp0, wp1, wp2, wp3, wp4, wp5, wp6, wp7;
+        [[maybe_unused]] raw_t wp0, wp1, wp2, wp3, wp4, wp5, wp6, wp7;
         auto load_wpre = [&](uint32_t kt_load) __attribute__((always_inline)) {
             if constexpr (kPreW) {
                 static_assert(kWIters == 8u, "kPreW expects 8 staging uint4s per thread");
-                auto ld = [&](uint32_t i) __attribute__((always_inline)) -> uint4 {
+                constexpr uint32_t kDiv = 16u / (uint32_t)sizeof(raw_t);   /* codes a stored byte */
+                auto ld = [&](uint32_t i) __attribute__((always_inline)) -> raw_t {
                     if (full_blk) {
-                        return *(const uint4*)(w_row0 + i * w_stride_i + kt_load + off_base0);
+                        return *(const raw_t*)(w_row0 + i * w_stride_i + (kt_load + off_base0) / kDiv);
                     }
                     const uint32_t r = r_base0 + i * (kDenseThreads / (kFK / 16u));
                     const uint32_t g = base + r;
                     const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
-                    return *(const uint4*)(src + kt_load + off_base0);
+                    return *(const raw_t*)(src + (kt_load + off_base0) / kDiv);
                 };
                 wp0 = ld(0u); wp1 = ld(1u); wp2 = ld(2u); wp3 = ld(3u);
                 wp4 = ld(4u); wp5 = ld(5u); wp6 = ld(6u); wp7 = ld(7u);
@@ -489,10 +511,10 @@ __device__ __forceinline__ void lm_wmma_body(
              * __syncthreads() would also wait for the scale and fragment loads in flight. */
             if (kt > 0u) lds_barrier();
             if constexpr (kPreW) {
-                auto st = [&](uint32_t i, uint4 v) __attribute__((always_inline)) {
+                auto st = [&](uint32_t i, raw_t v) __attribute__((always_inline)) {
                     const uint32_t r = r_base0 + i * (kDenseThreads / (kFK / 16u));
                     const uint32_t sw = (r & 7u) << 4;
-                    *(uint4*)(s_w + (size_t)r * kFK + (off_base0 ^ sw)) = v;
+                    *(uint4*)(s_w + (size_t)r * kFK + (off_base0 ^ sw)) = lm_expand<TB>(v, tv);
                 };
                 st(0u, wp0); st(1u, wp1); st(2u, wp2); st(3u, wp3);
                 st(4u, wp4); st(5u, wp5); st(6u, wp6); st(7u, wp7);
@@ -617,17 +639,17 @@ __device__ __forceinline__ void lm_wmma_body(
 
 #define R4D_LMW_PARAMS const uint8_t* __restrict__ W, const uint16_t* __restrict__ A,           \
     uint32_t a_ld, float* __restrict__ C, uint32_t c_ld, uint32_t rows, uint32_t cols,          \
-    uint32_t w_ld, uint32_t m_real
+    uint32_t w_ld, uint32_t m_real, uint32_t b0, uint32_t nb
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
 __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void lm_wmma_kernel(
     R4D_LMW_PARAMS) {
-    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
+    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real, b0, nb);
 }
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
 __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void r4dchain_lm_wmma(
     R4D_LMW_PARAMS) {
     r4d_chain_wait();
-    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
+    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real, b0, nb);
     r4d_chain_done();
 }
 #undef R4D_LMW_PARAMS
@@ -695,10 +717,10 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
                 const int rc = (fkb == 2u)
                     ? R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<4, 2, 2, TB> : lm_wmma_kernel<4, 2, 2, TB>),
                                dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,
-                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
+                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc, 0u, blocks)
                     : R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<4, 1, 2, TB> : lm_wmma_kernel<4, 1, 2, TB>),
                                dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,
-                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc);
+                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc, 0u, blocks);
                 if (rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
                 continue;
             }
@@ -714,11 +736,22 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
             const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
             float* cc = (float*)c + (size_t)m0 * c_ld;
             int rc = RAD_OK;
+            /* One launch over a 200k vocabulary runs 1.3 ms and the card then idles some 170-265 us
+             * before the next launch, chained or not; two launches of half of it do not (gfx1201,
+             * 202048 x 6656 x 4 bits at M = 16: 1,550 -> 1,377 us; 4 parts 1,426, 8 parts 1,524). */
+            static const uint32_t forced = [] {
+                const char* e = getenv("RADIANCE_R4D_LM_PARTS");
+                return e ? (uint32_t)std::max(0, atoi(e)) : 0u;
+            }();
+            const uint32_t parts = forced ? forced : (blocks > 1024u ? 2u : 1u);
+            const uint32_t part = (blocks + parts - 1u) / parts;
 #define R4D_LMW2(MTV, FKV)                                                                  \
-    rc = R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<MTV, FKV, 1, TB>                           \
-                              : lm_wmma_kernel<MTV, FKV, 1, TB>),                           \
-                  dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,             \
-                  (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
+    for (uint32_t b0 = 0; rc == RAD_OK && b0 < blocks; b0 += part)                          \
+        rc = R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<MTV, FKV, 1, TB>                       \
+                                  : lm_wmma_kernel<MTV, FKV, 1, TB>),                       \
+                      dim3(std::min(part, blocks - b0)), dim3(kDenseThreads), 0,            \
+                      (const uint8_t*)wq, ac, (uint32_t)a_ld, cc, (uint32_t)c_ld, rows,     \
+                      cols, (uint32_t)w_ld, (uint32_t)Mc, b0, blocks)
 #define R4D_LMW(MTV) do { if (fkb == 2u) R4D_LMW2(MTV, 2); else R4D_LMW2(MTV, 1); } while (0)
             switch (mt) {
                 case 1:  R4D_LMW(1); break;

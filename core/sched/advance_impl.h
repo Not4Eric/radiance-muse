@@ -127,7 +127,10 @@ RAD_ADV_FN int32_t adv_cvec_flag(const StepSlot& S, int32_t pos, int32_t st, int
     return (1 << 20) | ((S.cvec_slot & 0xFFF) << 8) | reset | (phase & 0xF);
 }
 
-RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
+/* `work`: kAdvWork integers this row may use. The kernel gives it group memory: a local array would be
+ * private memory, for which the runtime keeps over 100 MiB of the card once one kernel asks. */
+enum { kAdvWork = 4 * (1 + RAD_SCHED_MAX_SPEC) };
+RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i, int32_t* __restrict__ work) {
     const int32_t* rows = adv_i32(a, a.row_off);
     const int32_t rtok = rows[a.row_pitch + i];
     const int32_t rout = rows[2 * a.row_pitch + i];
@@ -239,8 +242,8 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                  * position cannot address them) and rotates at base + its depth, the position the
                  * token would have if its path were committed. Attention reads spec_parent to see
                  * only a row's own ancestors inside the block. */
-                int32_t dep[1 + RAD_SCHED_MAX_SPEC], at[1 + RAD_SCHED_MAX_SPEC];
-                int32_t rc_st[1 + RAD_SCHED_MAX_SPEC], rc_body[1 + RAD_SCHED_MAX_SPEC];
+                int32_t *dep = work, *at = work + (1 + RAD_SCHED_MAX_SPEC);
+                int32_t *rc_st = work + 2 * (1 + RAD_SCHED_MAX_SPEC), *rc_body = work + 3 * (1 + RAD_SCHED_MAX_SPEC);
                 const bool upd_cvec = (a.proj_on != nullptr && S.cvec_active != 0);
                 for (int32_t j = 0; j < n; ++j) {
                     const int32_t p = j == 0 ? -1 : adv_parent(S, j);
@@ -292,7 +295,7 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * nowhere. Run after ADV_ACCEPT, which wrote the path, and before ADV_BTAKE. A chain
          * verify's path is its first `acc` rows (npath 0). */
         const int32_t base = S.head - S.acc;
-        int32_t at[1 + RAD_SCHED_MAX_SPEC];
+        int32_t* at = work;
         at[0] = base;
         adv_pos(a, pos, k, base);
         for (int32_t j = 1; j < n; ++j) { at[j] = -1; adv_pos(a, pos, k + j, base); }
@@ -394,6 +397,13 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
         return;
     }
 }
+#if !defined(__HIP_DEVICE_COMPILE__)
+/* The host's row, its integers on the stack. */
+inline void adv_row(const AdvanceArgs& a, int i) {
+    int32_t work[kAdvWork];
+    adv_row(a, i, work);
+}
+#endif
 
 /* ADV_COMPACT for one (batch row, pool, layer, head): the moves the row's accepted path asks
  * for. Node path[t] is stored at index path[t] (a paged pool: the anchor's position + path[t];

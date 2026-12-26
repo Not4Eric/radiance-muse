@@ -1473,6 +1473,11 @@ struct MuseTaps {
     int     layer[MAX_TAPS] = {};
     rad_buf src = 0;
     rad_op  op  = 0;
+    /* declare_pair: each tap quantised where it is taken, into its columns of the context pass's
+     * rotated int8 pair, so no bf16 concatenation is held through the trunk. */
+    rad_buf q8 = 0, s8 = 0;
+    rad_op  op_q = 0;
+    int64_t grp = RAD_SCALE_GROUP;
 
     int read(const RadModelMeta* meta, int64_t n_layer) {
         n = 0;
@@ -1494,7 +1499,29 @@ struct MuseTaps {
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
+    /* The bytes op_qsrc would make of the concatenation: a scale group never spans two taps. */
+    int declare_pair(RadBuilder* b, Names& nm, const Geom& g, int64_t rows, rad_buf residual,
+                     int64_t group) {
+        if (n <= 0) return RAD_OK;
+        if (group < 1 || g.n_embd % group) return RAD_E_INVAL;
+        grp = group;
+        dflash_decl_act_pair(b, nm, "draft_srcq", "draft_srcs", RAD_I8, grp, rows, (int64_t)n * g.n_embd, &q8, &s8);
+        if (!q8 || !s8) return RAD_E_INVAL;
+        op_q = rw(b, RAD_OP(b, "had_quant_act_i8g",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                    RAD_INT("group", grp), RAD_STR("dtype", g.dtype)),
+                         RAD_NOWEIGHTS),
+                  {residual}, {q8, s8});
+        return op_q ? RAD_OK : RAD_E_INVAL;
+    }
+
     void step(RadCtx* c, rad_buf residual, int64_t rows, int64_t l, int64_t n_embd) const {
+        if (op_q)
+            for (int t = 0; t < n; ++t)
+                if (layer[t] == l)
+                    RAD_ISSUE_N(c, op_q, rows, brows(residual, rows),
+                                bcol(q8, (int64_t)t * n_embd, n_embd, rows),
+                                bcol(s8, (int64_t)t * n_embd / grp, n_embd / grp, rows));
         if (!op) return;
         for (int t = 0; t < n; ++t)
             if (layer[t] == l)

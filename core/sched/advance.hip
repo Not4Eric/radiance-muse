@@ -15,18 +15,20 @@ extern "C" int rad_dev_chain_enabled(void);   /* core/device/device.h */
 
 namespace {
 
-constexpr int kThreads = 64;
+constexpr int kThreads = 32;   /* rows a block: 32 x kAdvWork integers of group memory */
 
 __global__ __launch_bounds__(kThreads) void rad_step_advance(rad::AdvanceArgs a) {
+    __shared__ int32_t work[kThreads][rad::kAdvWork];
     const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
-    if (i < a.n_seq) rad::adv_row(a, i);
+    if (i < a.n_seq) rad::adv_row(a, i, work[threadIdx.x]);
 }
 
 /* The chained forms (chain_kernel.h), launched where launches chain. */
 __global__ __launch_bounds__(kThreads) void r4dchain_step_advance(rad::AdvanceArgs a) {
     rad_chain_wait();
+    __shared__ int32_t work[kThreads][rad::kAdvWork];
     const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
-    if (i < a.n_seq) rad::adv_row(a, i);
+    if (i < a.n_seq) rad::adv_row(a, i, work[threadIdx.x]);
     rad_chain_done();
 }
 

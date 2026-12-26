@@ -705,7 +705,14 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _bf16)(const RadArgs* a, Rad
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8_scratch)(const RadArgs* a) {
     return g8_prefill_h128_scratch(a, 2 * 128 + 4);
 }
+#if R4D_ATTN_GQA == 16
+extern "C" int r4d_attn_prefill_i8x2_try(const RadArgs* a, RadStream s, int win);
+#endif
 extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8)(const RadArgs* a, RadStream s) {
+#if R4D_ATTN_GQA == 16
+    // A prefill chunk goes to the 8-bit kernel (r4d_attn_prefill_h128_i8x2.hip).
+    if (const int rc8 = r4d_attn_prefill_i8x2_try(a, s, 0); rc8 <= 0) return rc8;
+#endif
     R4DArgs r;
     const int rc = fill_paged_row(a, &r, 128, 2 * 128 + 4);
     if (rc != RAD_OK) return rc;

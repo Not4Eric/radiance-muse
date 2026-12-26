@@ -1012,18 +1012,36 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
     else      { const float* so = (const float*)a.scratch;
                 sm = so + nrow * HEAD_DIM; sl = sm + nrow; }
 
-    // max is order-independent and wave-uniform, so it is a scalar walk. The sum reproduces the
-    // LDS tree's association (stride-32 pre-accumulation, then xor butterfly 16..1) so results
-    // match the non-vector merge bit for bit.
-    float gmax = -INFINITY;
-    for (int s = 0; s < u; ++s) gmax = fmaxf(gmax, sm[base + s]);
-    float tot = 0.0f;
-    for (int s = lane; s < u; s += 32) {
-        const float mm = sm[base + s];
-        const float w  = (mm <= -3.0e38f) ? 0.0f : ex2(mm - gmax);
-        tot += w * sl[base + s];
+    // Every partial's maximum and sum in one round trip, a segment a lane (two at most, splits <= 64),
+    // and each segment's weight taken from its lane below: a walk that loads them one by one waits on
+    // the cache once a segment, and that was most of the merge. The sum keeps the LDS tree's
+    // association (stride-32 pre-accumulation, then xor butterfly 16..1), so the results match the
+    // non-vector merge bit for bit.
+    const int nu = (int)__builtin_amdgcn_readfirstlane((uint32_t)u);
+    float wl[2] = { 0.0f, 0.0f }, tot = 0.0f;
+    {
+        float mv[2] = { -INFINITY, -INFINITY }, lv[2] = { 0.0f, 0.0f };
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            if (nu > 32 * b) {
+                const int sx = lane + 32 * b, sc = sx < nu ? sx : nu - 1;   // never a guarded load
+                const float m = sm[base + sc], l = sl[base + sc];
+                mv[b] = sx < nu ? m : -INFINITY;
+                lv[b] = sx < nu ? l : 0.0f;
+            }
+        }
+        const float gmax = r4d_wave_max(fmaxf(mv[0], mv[1]));
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const float w = (mv[b] <= -3.0e38f) ? 0.0f : ex2(mv[b] - gmax);
+            tot += w * lv[b];
+            wl[b] = PF16 ? w * lv[b] : w;
+        }
     }
     tot = r4d_wave_sum(tot);
+    auto wgt = [&](int sx) {                                               // `sx` is the wave's
+        return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(sx < 32 ? wl[0] : wl[1]), sx & 31));
+    };
 
     float ch[CHAINS][DPL];
     #pragma unroll
@@ -1031,52 +1049,49 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         #pragma unroll
         for (int j = 0; j < DPL; ++j) ch[i][j] = 0.0f;
 
-    auto wgt = [&](int sx) {
-        const float mm = sm[base + sx];
-        const float w  = (mm <= -3.0e38f) ? 0.0f : ex2(mm - gmax);
-        return PF16 ? w * sl[base + sx] : w;
-    };
-
-    int s = 0;
-    if (PF16) {
-        const uint16_t* op = (const uint16_t*)a.scratch + base * HEAD_DIM + lane * DPL;
-        // One aligned access per lane per segment: 16 bytes at head_dim 256, 8 at 128.
-        union { uint4 u4; uint2 u2; __fp16 h[DPL]; } r;
-        auto rd = [&](int sx) {
-            if (DPL == 8) r.u4 = *(const uint4*)(op + (size_t)sx * HEAD_DIM);
-            else          r.u2 = *(const uint2*)(op + (size_t)sx * HEAD_DIM);
-        };
-        for (; s + CHAINS <= u; s += CHAINS) {
-            #pragma unroll
-            for (int i = 0; i < CHAINS; ++i) {
-                rd(s + i);
-                const float w = wgt(s + i);
+    // BT segments a round trip, loaded before any is used; a slot past the last segment re-reads it
+    // and is dropped. Segments go to the chains in fours, the last nu % CHAINS to chain 0.
+    constexpr int BT = DPL == 8 ? 8 : 16;
+    typedef typename std::conditional<PF16 != 0, uint16_t, float>::type part_t;
+    typedef float mg_v4 __attribute__((ext_vector_type(4)));
+    const part_t* op = (const part_t*)a.scratch + base * HEAD_DIM + lane * DPL;
+    for (int s = 0; s < nu; s += BT) {
+        float v[BT][DPL];
+        #pragma unroll
+        for (int k = 0; k < BT; ++k) {
+            const part_t* p = op + (size_t)(s + k < nu ? s + k : nu - 1) * HEAD_DIM;
+            if constexpr (PF16 != 0) {
+                union { uint4 u4; uint2 u2; __fp16 h[DPL]; } r;   // one aligned access: 16 bytes at 256, 8 at 128
+                if (DPL == 8) r.u4 = *(const uint4*)p; else r.u2 = *(const uint2*)p;
                 #pragma unroll
-                for (int j = 0; j < DPL; ++j) ch[i][j] = fmaf(w, (float)r.h[j], ch[i][j]);
+                for (int j = 0; j < DPL; ++j) v[k][j] = (float)r.h[j];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < DPL; j += 4) {
+                    const mg_v4 f = *(const mg_v4*)(p + j);
+                    v[k][j] = f[0]; v[k][j + 1] = f[1]; v[k][j + 2] = f[2]; v[k][j + 3] = f[3];
+                }
             }
         }
-        for (; s < u; ++s) {
-            rd(s);
-            const float w = wgt(s);
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) ch[0][j] = fmaf(w, (float)r.h[j], ch[0][j]);
-        }
-    } else {
-        const float* op = (const float*)a.scratch + base * HEAD_DIM + lane * DPL;
-        for (; s + CHAINS <= u; s += CHAINS) {
-            #pragma unroll
-            for (int i = 0; i < CHAINS; ++i) {
-                const float* p = op + (size_t)(s + i) * HEAD_DIM;
-                const float w = wgt(s + i);
+        #pragma unroll
+        for (int g = 0; g < BT; g += CHAINS) {
+            if (s + g + CHAINS <= nu) {
                 #pragma unroll
-                for (int j = 0; j < DPL; ++j) ch[i][j] = fmaf(w, p[j], ch[i][j]);
+                for (int i = 0; i < CHAINS; ++i) {
+                    const float w = wgt(s + g + i);
+                    #pragma unroll
+                    for (int j = 0; j < DPL; ++j) ch[i][j] = fmaf(w, v[g + i][j], ch[i][j]);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < CHAINS - 1; ++i) {
+                    if (s + g + i < nu) {
+                        const float w = wgt(s + g + i);
+                        #pragma unroll
+                        for (int j = 0; j < DPL; ++j) ch[0][j] = fmaf(w, v[g + i][j], ch[0][j]);
+                    }
+                }
             }
-        }
-        for (; s < u; ++s) {
-            const float* p = op + (size_t)s * HEAD_DIM;
-            const float w = wgt(s);
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) ch[0][j] = fmaf(w, p[j], ch[0][j]);
         }
     }
 
@@ -1454,8 +1469,9 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 
 // The windowed legs' decode (WIN = 1): the attention kernel at the gqa-aligned height, then the
 // merge, one wave per row when there are enough rows and the segment count fits a wave, else the
-// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows, and
-// the full-attention legs' merge constants (two rows a block, the wave form from 256 rows).
+// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows (128 or
+// 256 where the unit raises MAX_ROWS: eight or sixteen waves), and the full-attention legs' merge
+// constants (two rows a block, the wave form from 256 rows).
 // Returns 0, a negative code for a shape it does not serve, or -100 - hipError_t.
 template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64>
 static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
@@ -1476,6 +1492,13 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
+    else if constexpr (MAX_ROWS > 128) {
+        /* Sixteen waves hold a 16-row verify at gqa 16, as the full-attention gqa-16 leg does
+         * (g8_decode_launch); a wave past the last row computes and stores nothing. */
+        if      (nw > 8) R4D_WIN_LAUNCH(16);
+        else if (nw > 4) R4D_WIN_LAUNCH(8);
+        else             R4D_WIN_LAUNCH(4);
+    }
     else if constexpr (MAX_ROWS > 64) {
         if (nw > 4) R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
         else        R4D_WIN_LAUNCH(4);

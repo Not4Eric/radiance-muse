@@ -688,8 +688,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             return RAD_E_DTYPE;
         }
     }
-    op_qsrc = dflash_decl_quant(b, qop, crows, cfg.n_taps * g.n_embd, qgr, g.dtype,
-                                w.src, w.srcq, w.srcs);
+    /* No bf16 taps: the trunk wrote their pair (Dflash2MetaOpts::src_q8). */
+    if (w.src)
+        op_qsrc = dflash_decl_quant(b, qop, crows, cfg.n_taps * g.n_embd, qgr, g.dtype,
+                                    w.src, w.srcq, w.srcs);
     if (fc_rows) {
         op_cfc = w_fc.gemm(b, crows, fc_rows, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.cpart},
                            g.n_embd);
@@ -1304,7 +1306,7 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     const int32_t* slot_full = kvb_full ? kvb_full->slot_mapping : nullptr;
 
     /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
-    RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
+    if (op_qsrc) RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
     if (fc_rows) {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.cpart, T), RAD_NONE, w_fc.bref());
@@ -1604,6 +1606,11 @@ struct Dflash2MetaOpts {
     int64_t     prefetch     = 0;
     int64_t     trained_blk  = 0;        /* > 0 overrides draft.dflash_config.block_size */
     rad_buf     src_buf      = 0;
+    /* The taps as the context pass's rotated int8 pair (MuseTaps::declare_pair), then no src_buf;
+     * the caller has made probe_i8's reading and passes it. */
+    rad_buf     src_q8 = 0, src_s8 = 0;
+    int64_t     src_group    = 0;
+    bool        fc_mapped    = false;   /* probe_i8 was called: fc.weight has its map */
     rad_weight  tok_embd     = 0;
     rad_weight  head_w       = 0;        /* non-zero enables logit_rerank probe on output.weight */
     bool        rerank_bf16  = false;    /* also allow RAD_BF16 output.weight for logit_rerank */
@@ -1828,7 +1835,13 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.k       = decl_b(b, nm.f("df_k"),       dg.act_dtype, {qr, kvd});
     dw.v       = decl_b(b, nm.f("df_v"),       dg.act_dtype, {qr, kvd});
     dw.attn    = decl_b(b, nm.f("df_attn"),    dg.act_dtype, {qr, qd});
-    if (o.probe_i8) {
+    if (o.src_q8) {
+        dc.act_i8 = true;
+        dc.act_g8 = o.src_group;
+        dc.fc_mapped = true;
+    } else if (o.fc_mapped) {
+        dc.fc_mapped = true;   /* probed, and not rotated int8 */
+    } else if (o.probe_i8) {
         RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
         dc.fc_mapped = true;
     }
@@ -1852,8 +1865,13 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
                 (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
         return RAD_E_INVAL;
     }
-    dflash_decl_act_pair(b, nm, "df_srcq", "df_srcs", dqt, dqg, dg.max_tok,
-                         dc.n_taps * dg.n_embd, &dw.srcq, &dw.srcs);
+    if (o.src_q8) {
+        dw.srcq = o.src_q8;
+        dw.srcs = o.src_s8;
+    } else {
+        dflash_decl_act_pair(b, nm, "df_srcq", "df_srcs", dqt, dqg, dg.max_tok,
+                             dc.n_taps * dg.n_embd, &dw.srcq, &dw.srcs);
+    }
     dflash_decl_act_pair(b, nm, "df_cq",   "df_cs",   dqt, dqg, dg.max_tok, dg.n_embd,
                          &dw.cq,   &dw.cs);
     dflash_decl_act_pair(b, nm, "df_h2q",  "df_h2s",  dqt, dqg, qr, dg.n_embd, &dw.h2q, &dw.h2s);
@@ -1866,7 +1884,11 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     if (o.head_w) {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || (o.rerank_bf16 && hd == RAD_BF16);
+        /* logit_rerank_iqr reads the 2- to 6-bit table head logits_gemm_iqr stores. */
+        const bool ok_iqr = hd == RAD_U2 || hd == RAD_U3 || hd == RAD_U4 || hd == RAD_U5 ||
+                            hd == RAD_U6;
+        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || ok_iqr ||
+                           (o.rerank_bf16 && hd == RAD_BF16);
         if (ok_dt && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
             df->w_lm  = o.head_w;
             df->top_w = Dflash2::kRerankR;

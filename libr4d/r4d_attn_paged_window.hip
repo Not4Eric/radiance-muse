@@ -1446,7 +1446,16 @@ extern "C" {
 /* h128 gqa16: Muse Glimmer's sliding layers, 32 query heads over 2 KV heads; the same
  * launch_attn the sink variant below already runs at this geometry. */
 R4D_WIN_DEF(64, 7)  /* Ming-3.0-tts: 14 query heads over 2, full and a 65-key sliding window */
-R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4) R4D_WIN_DEF(128, 16)
+R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4)
+/* ...whose prefill chunks go to the 8-bit kernel at the int8 cache (r4d_attn_prefill_h128_i8x2.hip). */
+int r4d_attn_prefill_i8x2_try(const RadArgs* a, RadStream s, int win);
+int r4d_rad_attn_window_h128_gqa16_bf16(const RadArgs* a, RadStream s) {
+    return r4d_win::launch_attn<128, 16, 0>(a, s);
+}
+int r4d_rad_attn_window_h128_gqa16_i8(const RadArgs* a, RadStream s) {
+    if (const int rc8 = r4d_attn_prefill_i8x2_try(a, s, 1); rc8 <= 0) return rc8;
+    return r4d_win::launch_attn<128, 16, 2>(a, s);
+}
 R4D_WIN_DEF(256, 1) R4D_WIN_DEF(256, 2) R4D_WIN_DEF(256, 4) R4D_WIN_DEF(256, 8)
 R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) R4D_WIN_DEF(512, 16)
 #undef R4D_WIN_DEF

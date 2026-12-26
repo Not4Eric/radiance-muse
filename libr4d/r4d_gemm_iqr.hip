@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 /* The i8a8 narrow tile's grid and split rules and its finisher counters (r4d_gemm_i8a8.hip): a
  * split here sums each output as the int8 tile's does. */
@@ -382,11 +383,11 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
     const uint32_t rt = blockIdx.x + half * (N / 32u), row0 = rt * 16u;
     /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
     uint32_t tok[NT];
-    const int8_t* xrow[NT];
+    uint32_t xrow[NT];   /* the lane's first activation byte, from X */
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
         tok[j] = min(j * 16u + frag_c(lane), M - 1u);
-        xrow[j] = X + (size_t)tok[j] * x_ld + frag_k0(lane);
+        xrow[j] = tok[j] * x_ld + frag_k0(lane);
     }
 
     f8v out[NT];
@@ -397,24 +398,34 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
         corr[j] = 0.0f;
     }
     uint32_t nflush = 0;
+    /* a unit's first accumulator, held in registers: the first multiply reads it as its addend,
+     * where a constant would be moved into its result a unit */
+    f8v first = rb_first<BIAS ? 32 : 0>();
+    if constexpr (BIAS) asm("" : "+v"(first));
     auto bload = [&](uint32_t j, uint32_t kb, i2v (&b)[8], bool live) {
+        const int8_t* const xb = scalar_base(X + kb * kBlock);
 #pragma unroll
         for (uint32_t ks = 0; ks < 8; ++ks) {
-            const uint2 v = live ? *(const uint2*)(xrow[j] + kb * kBlock + ks * kK)
-                                 : make_uint2(0u, 0u);
+            const r4d_iqr_u2v v = live ? 
+                *(r4d_iqr_gu2)((r4d_iqr_gu8)xb + (size_t)xrow[j] + ks * kK)
+                                 : r4d_iqr_u2v{ 0u, 0u };
             b[ks][0] = (int)v.x;
             b[ks][1] = (int)v.y;
         }
     };
     /* Preload constant table + first weight tile before waiting on the preceding chained kernel
      * (zero extra VGPRs; hides first K-block weight read under hc_up_w / attn_combine_gq). */
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw raws[2];
+    raws[0] = D::template fetch<true>(c, rt, wave, lane, wave < c.nkb);
     if (CH::on) r4d_chain_wait_vec();
-    i2v bc[8], bn[8], bq[2][8];
-    bload(0u, wave, bc, wave < c.nkb);
-    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
+    i2v bs[2][8], bq[2][8];
+    bload(0u, wave, bs[0], wave < c.nkb);
+    /* One unit from (cur, bc), the next one's operands asked for into (nxt, bn). The loop below
+     * takes two a turn with the pairs' roles exchanged, so nothing is moved between them. */
+    auto unit = [&](uint32_t kb, const typename D::Raw& cur, typename D::Raw& nxt, const i2v (&bc)[8],
+                    i2v (&bn)[8]) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            nxt = D::template fetch<true>(c, rt, kb + KW, lane, true);
             bload(0u, kb + KW, bn, true);
         }
         uint32_t w[16];
@@ -448,11 +459,11 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
         for (uint32_t j = 0; j < NT; ++j) {
             if (j + 1u < NT) bload(j + 1u, kb, bq[(j + 1u) & 1u], true);
             /* two chains of four steps, so a step does not wait on the one before it */
-            f8v raw = rb_first<BIAS ? 32 : 0>();
+            f8v raw = first;
 #pragma unroll
             for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
                 raw = mma_i8(frag_of(a8[ks / 4u], ks % 4u), bq[j & 1u][ks], raw);
-            const float as = XS[(size_t)tok[j] * xs_ld + kb];
+            const float as = ((r4d_iqr_gf32)scalar_base(XS + kb))[tok[j] * xs_ld];
             if constexpr (BIAS) {
                 const float sb = sbw * as;
                 corr[j] += sb;
@@ -476,9 +487,11 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
                 nflush = 0;
             }
         }
-        cur = nxt;
-#pragma unroll
-        for (uint32_t ks = 0; ks < 8; ++ks) bc[ks] = bn[ks];
+    };
+    for (uint32_t kb = wave; kb < c.nkb; kb += 2u * KW) {
+        unit(kb, raws[0], raws[1], bs[0], bs[1]);
+        if (kb + KW >= c.nkb) break;
+        unit(kb + KW, raws[1], raws[0], bs[1], bs[0]);
     }
     /* each wave's partials in its own tile, behind its last transpose's reads */
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
@@ -882,6 +895,72 @@ void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const floa
     }
 }
 
+/* ---- the sliced prefill --------------------------------------------------------------------------
+ *
+ * The tile above decodes as it goes: the blocks of an N tile claim its eight parts between them and
+ * wait for the last. At 1024 rows (eight blocks an N tile) every block both decodes and waits, and
+ * on gate_up (39936 x 6656, 3 bits) that is half the launch.
+ *
+ * Here the weight goes in slices of rows: one launch decodes a slice into the scratch with as many
+ * waves as the card holds, the next multiplies it. The scratch is one slice instead of the whole int8
+ * weight, and a slice under the 64 MiB Infinity Cache is written and read there: the decode of gate_up
+ * takes 424 us in 40-48 MiB slices, 704 whole.
+ *
+ * A weight under one f32 scale a row multiplies through r4d_gemm_i8_token.h, one activation scale a
+ * token; RADIANCE_R4D_IQR_TOKEN=0 keeps the folding tile, whose bytes are iqr_prefill_kernel's. Every
+ * other form multiplies through the folding tile.
+ *
+ * RADIANCE_R4D_IQR_SLICE_MIB (read once a process) is the slice's size; 0 keeps the tile above. */
+#include "r4d_gemm_i8_token.h"
+
+inline long long env_ll(const char* name, long long dflt, long long hi) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return dflt;
+    char* end = nullptr;
+    const long long n = std::strtoll(e, &end, 10);
+    if (*end || n < 0 || n > hi) {
+        std::fprintf(stderr, "[r4d] %s='%s' ignored: want 0..%lld\n", name, e, hi);
+        return dflt;
+    }
+    return n;
+}
+inline long long slice_mib() {
+    static const long long v = env_ll("RADIANCE_R4D_IQR_SLICE_MIB", 40, 4096);
+    return v;
+}
+inline bool token_scale() {
+    static const bool v = env_ll("RADIANCE_R4D_IQR_TOKEN", 1, 1) != 0;
+    return v;
+}
+/* Rows a slice, and the scratch, the same for every form: a slice of the weight, then either the
+ * activation rescaled and its token scales or the slice's fold scales. */
+inline long long slice_rows(long long N, long long K, long long unit = kPBN) {
+    return tk_slice_rows(N, K, slice_mib(), unit);
+}
+inline long long slice_bytes(long long N, long long K, long long unit = kPBN) {
+    return tk_al(slice_rows(N, K, unit) * K);
+}
+/* The gated fold always goes in slices: at the size above, or its default where that is 0. */
+inline long long gated_mib() { return slice_mib() > 0 ? slice_mib() : 40; }
+inline long long gated_tiled_bytes(long long M, long long N, long long K) {
+    return tk_al(tk_slice_rows(N, K, gated_mib(), 256) * K) + tk_act_bytes(M, K);
+}
+inline long long sliced_scratch(long long M, long long N, long long K, long long unit = kPBN) {
+    return slice_bytes(N, K, unit) +
+           std::max(tk_act_bytes(M, K), tk_al(slice_rows(N, K, unit) * (K / kBlock) * 2));
+}
+
+template <class F, int RB>
+__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+void iqr_slice_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
+                      const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
+                      const float* __restrict__ Rs, const float* __restrict__ Cf,
+                      uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld,
+                      uint32_t sa_ld, uint32_t n_rows) {
+    gemm_8a8_prefill_body<RB, PrefillPlain, F::SC == kRowF32>(
+        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, K / kBlock, PrefillPlain{}, Rs, Cf, 0u, n_rows);
+}
+
 /* ---- the forms built: r4d_iqr.h's list ------------------------------------------------ */
 
 #define R4D_IQR_T(k, b, lv, l, lrb, sc) FormT<k, b, lv, l, lrb, sc>
@@ -1110,15 +1189,54 @@ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int sp
 bool own_scales_serve(const Form& f) {
     return (f.scale == kBf16 && f.lrb == 0) || f.scale == kRowF32;   /* kRowF32: read in place */
 }
-long long tiled_scratch(const Form& f, long long N, long long K) {
+long long tiled_scratch(const Form& f, long long M, long long N, long long K) {
+    if (slice_mib() > 0 && N % kPBN == 0) return sliced_scratch(M, N, K);
     return align256(N * K) + (own_scales_serve(f) ? 0 : align256(N * (K / kBlock) * 2));
+}
+
+template <class F>
+int sliced_launch(const Operands& g, void* scratch, RadStream stream) {
+    const Form f = form(g.word);
+    const Ctx c = ctx_of(g);
+    const long long rows = slice_rows(g.N, g.K);
+    uint8_t* const wp = (uint8_t*)scratch;
+    uint8_t* const rest = wp + slice_bytes(g.N, g.K);
+    const uint32_t M = (uint32_t)g.M, N = (uint32_t)g.N, K = (uint32_t)g.K;
+    const uint8_t* const A = (const uint8_t*)g.a->data;
+    const float* const Sa = (const float*)g.as->data;
+    uint16_t* const y = (uint16_t*)g.y->data;
+    const float *rs = nullptr, *cf = nullptr;
+    if constexpr (F::SC == kRowF32) {
+        rs = (const float*)c.S;
+        cf = (const float*)(c.S + cf_off(f, g.N, g.K));
+        if (token_scale()) {
+            const int rc = tk_run<F>(stream, c, (const int8_t*)A, Sa, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, rs,
+                                     cf, y, nullptr, wp, slice_mib(), g.M, g.N, g.K);
+            return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+        }
+    }
+    constexpr int kRB = F::SC == kRowF32 ? 0 : F::LRB >= 5 ? 32 : F::LRB >= 3 ? 8 : 0;
+    uint16_t* const sc = F::SC == kRowF32 || own_scales_serve(f) ? nullptr : (uint16_t*)rest;
+    int rc = RAD_OK;
+    for (long long n0 = 0; rc == RAD_OK && n0 < g.N; n0 += rows) {
+        const uint32_t n = (uint32_t)std::min(rows, g.N - n0);
+        rc = R4D_EMIT(stream, (iqr_decode_kernel<F, false>), dim3(n / 16u), dim3(kDecWaves * kWave), 0, c,
+                      wp, sc, (uint32_t)(n0 / 16), 0u, n / 16u);
+        if (rc == RAD_OK)
+            rc = R4D_EMIT(stream, (iqr_slice_kernel<F, kRB>), dim3((M + kPBM - 1) / kPBM, n / kPBN, 1),
+                          dim3(kPWaves * kWave), 0, A, Sa, wp,
+                          sc ? sc : (const uint16_t*)g.bs->data + n0 * g.nkb, rs ? rs + n0 : nullptr, cf,
+                          y + n0, M, K, N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, n);
+    }
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
 template <class F>
 int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadStream stream) {
     const Form f = form(g.word);
-    if (!scratch || scratch_bytes < tiled_scratch(f, g.N, g.K)) return R4D_NO(RAD_E_SHAPE);
+    if (!scratch || scratch_bytes < tiled_scratch(f, g.M, g.N, g.K)) return R4D_NO(RAD_E_SHAPE);
     if (g.N % kPBN || (uintptr_t)g.y->data & 15u) return R4D_NO(RAD_E_SHAPE);
+    if (slice_mib() > 0) return sliced_launch<F>(g, scratch, stream);
     unsigned int* const ctl = r4d_8a8_split_ctr(stream, g.y->data);
     if (!ctl || 3u * (uint32_t)(g.N / kPBN) > 8192u) return R4D_NO(RAD_E_DEVICE);
     IqrPre<F> pre;
@@ -1334,7 +1452,7 @@ namespace {
 
 /* gemm_nt_q_gated's operands at i8a8h: [0] a [1] a_scale [2] b [3] b_scale [4] q [5] scale
  * [6] out_bf16. The weight is one [N, K] IQR plane, gate rows then up rows. */
-int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
+int gated_operands(const RadArgs* a, Operands* g, GatedOut* go, long long max_m = 16) {
     g->a = r4d_opt(a, 0);
     g->as = r4d_opt(a, 1);
     g->b = r4d_opt(a, 2);
@@ -1355,7 +1473,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
     g->N = g->b->shape[0];
     g->K = g->b->shape[1];
     const long long n = g->N / 2;
-    if (g->M < 1 || g->M > 16 || g->N % 256 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
+    if (g->M < 1 || g->M > max_m || g->N % 256 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
     if (r4d_numel(g->a) != g->M * g->K || g->as->shape[0] != g->M || g->as->shape[1] != g->nkb)
         return R4D_NO(RAD_E_SHAPE);
@@ -1427,14 +1545,56 @@ extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadS
     return R4D_NO(RAD_E_UNSUPPORTED);
 }
 
+/* The prefill's gated fold (r4d_gemm_i8_token.h), for a weight under one f32 scale a row. */
+namespace {
+template <class F>
+int gated_tiled_launch(const Operands& g, const GatedOut& go, void* scratch, RadStream stream) {
+    if constexpr (in_part<F>() && F::SC == kRowF32) {
+        const Ctx c = ctx_of(g);
+        const TkGated tg{ go.Q, go.S, go.Yb, go.q_ld, go.s_ld, go.y_ld };
+        const int rc = tk_run<F>(stream, c, (const int8_t*)g.a->data, (const float*)g.as->data,
+                                 (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (const float*)c.S,
+                                 (const float*)(c.S + cf_off(form(g.word), g.N, g.K)), nullptr, &tg,
+                                 (uint8_t*)scratch, gated_mib(), g.M, g.N, g.K);
+        return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    } else {
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    }
+}
+}  // namespace
+
+#if R4D_IQR_PART == 0
+extern "C" int64_t r4d_rad_gemm_iqr_gated_tiled_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    if (M < 1 || N < 256 || K < 1) return 0;
+    return (int64_t)gated_tiled_bytes(M, N, K);
+}
+#endif
+
+extern "C" int R4D_IQR_CAT(r4d_iqr_gated_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
+    Operands g{};
+    GatedOut go{};
+    const int rc = gated_operands(a, &g, &go, 1ll << 20);
+    if (rc != RAD_OK) return rc;
+    if (!a->scratch || (long long)a->scratch_bytes < gated_tiled_bytes(g.M, g.N, g.K))
+        return R4D_NO(RAD_E_SCRATCH);
+    const uint32_t kw = kernel_word(g.word);
+#define R4D_IQR_GO(...)                                                                          \
+    if (in_part<R4D_IQR_T(__VA_ARGS__)>() && kw == R4D_IQR_T(__VA_ARGS__)::word())                \
+        return gated_tiled_launch<R4D_IQR_T(__VA_ARGS__)>(g, go, a->scratch, s);
+    R4D_IQR_FORMS(R4D_IQR_GO)
+#undef R4D_IQR_GO
+    return R4D_NO(RAD_E_UNSUPPORTED);
+}
+
 #if R4D_IQR_PART == 0
 extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
-    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
     if (N < 1 || K < 1) return 0;
     /* The scale part's size is the form's; the bound covers every form. */
     Form f;
     f.scale = kE4m3Tensor;
-    return (int64_t)tiled_scratch(f, N, K);
+    return (int64_t)tiled_scratch(f, std::max(M, 1ll), N, K);
 }
 #endif
 
@@ -1462,6 +1622,7 @@ using IqrPartFn = int (*)(const RadArgs*, RadStream);
     extern "C" int row##3(const RadArgs*, RadStream);
 R4D_IQR_PARTS_OF(r4d_iqr_m64_p)
 R4D_IQR_PARTS_OF(r4d_iqr_gated_p)
+R4D_IQR_PARTS_OF(r4d_iqr_gated_tiled_p)
 R4D_IQR_PARTS_OF(r4d_iqr_tiled_p)
 #undef R4D_IQR_PARTS_OF
 static_assert(kIqrParts == 4, "the entry points below name every part");
@@ -1480,6 +1641,12 @@ extern "C" int r4d_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) {
 extern "C" int r4d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) {
     static constexpr IqrPartFn fn[] = { r4d_iqr_gated_p0, r4d_iqr_gated_p1, r4d_iqr_gated_p2,
                                         r4d_iqr_gated_p3 };
+    return iqr_by_part(fn, a, s);
+}
+
+extern "C" int r4d_rad_gemm_iqr_gated_tiled(const RadArgs* a, RadStream s) {
+    static constexpr IqrPartFn fn[] = { r4d_iqr_gated_tiled_p0, r4d_iqr_gated_tiled_p1,
+                                        r4d_iqr_gated_tiled_p2, r4d_iqr_gated_tiled_p3 };
     return iqr_by_part(fn, a, s);
 }
 

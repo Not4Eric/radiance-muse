@@ -606,6 +606,11 @@ KernelRec* resolve(Func* fn, int ord) {
                                    &k->group_size);
     hsa_executable_symbol_get_info(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE,
                                    &k->private_size);
+    /* The first such dispatch makes the runtime keep scratch memory for the whole card
+     * (rad_dev_resident_scratch_bytes): say whose it is where the reserve was turned down. */
+    if (k->private_size && std::getenv("RADIANCE_QUEUE_SCRATCH_MIB"))
+        std::fprintf(stderr, "W device: kernel %s has a private segment of %u bytes a work item\n",
+                     fn->name.c_str(), k->private_size);
     /* The argument slot is fixed at 1 KiB; a larger segment would eat into the guard the fence
      * scheme needs between slots. No kernel in this tree comes near it. */
     if (k->kernarg_size > kKargMax) {
