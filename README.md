@@ -48,7 +48,7 @@ The engine in daily use was built with these CMake options, but by hand. This sc
 
 [local-ai-setup](https://github.com/Not4Eric/local-ai-setup) has a working config (`desktop/configs/radiance-muse.yaml`) and the scripts that start and stop the engine. Set `RADIANCE_DIR` there to the folder above.
 
-`muse-t4.recipe` is the quantization recipe of [this model file](https://github.com/Not4Eric/muse-glimmer-1.5-uncensored-radiance).
+`muse-t4.recipe` is the quantization recipe of the model file measured above.
 
 ## License
 
