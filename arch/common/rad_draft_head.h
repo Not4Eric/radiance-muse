@@ -335,11 +335,13 @@ struct CoarseHead {
      * i8 and no adapter's target, and one rank holds both. */
     int declare(RadBuilder* b, const RadModelMeta* meta, const Geom& g, const DraftHeadQ2& dh,
                 const char* lm_name, const char* lm_src, rad_weight lm, rad_buf x, float cap) {
+        const uint32_t lm_dt = weight_codes_dtype(b, lm_name, RAD_BF16);
+        const bool lm_ok = lm_dt == RAD_I8 || lm_dt == RAD_U2 || lm_dt == RAD_U3 ||
+                           lm_dt == RAD_U4 || lm_dt == RAD_U5 || lm_dt == RAD_U6;
         if (std::strcmp(rad_param_gets(meta->options, meta->n_options, "lm-head-scan", "draft"),
                         "draft") != 0 ||
             g.world != 1 || !dh.w_dh || !dh.w_dhs || dh.head_i8 || dh.head_bf16 ||
-            std::strcmp(g.dtype, "bf16") != 0 ||
-            weight_codes_dtype(b, lm_name, RAD_BF16) != RAD_I8 ||
+            std::strcmp(g.dtype, "bf16") != 0 || !lm_ok ||
             rad_lora_source_targeted(b, lm_src) || !rad_op_declared(b, "logits_refine"))
             return RAD_OK;
         h.w_dh = dh.w_dh;
