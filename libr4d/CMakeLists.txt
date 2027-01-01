@@ -41,10 +41,18 @@ endif()
 option(RAD_R4D_MUSE_ONLY "Build only the libr4d HIP units and rows needed by Muse-Glimmer-1.5" OFF)
 if(RAD_R4D_MUSE_ONLY)
   set(R4D_UNITS
+    "r4d_ar_oneshot_2rank_exact|"
+    "r4d_ar_oneshot_2rank_wht6|"
     "r4d_attn_dense_bf16|"
     "r4d_attn_paged_h128_gqa16|"
     "r4d_attn_paged_h128_gqa16w|"
+    "r4d_attn_paged_h128_gqa2w|"
+    "r4d_attn_paged_h128_gqa3|"
     "r4d_attn_paged_h128_gqa4|"
+    "r4d_attn_paged_h128_gqa4w|"
+    "r4d_attn_paged_h128_gqa8w|"
+    "r4d_attn_paged_h128_gqa9w|"
+    "r4d_attn_paged_h256_gqa2|"
     "r4d_attn_paged_h256_gqa6|"
     "r4d_attn_paged_window|"
     "r4d_attn_prefill_h128_i8|"
