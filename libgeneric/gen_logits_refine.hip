@@ -14,6 +14,7 @@
 // Scoring: one wave a candidate.
 #include "gen_common.h"
 #include "gen_chain.h"
+#include "gen_iqr.h"
 #include "gen_softcap.h"
 #include "rad_sample.h"
 #include <hip/hip_bf16.h>
@@ -225,4 +226,142 @@ extern "C" int gen_rad_logits_refine_i8(const RadArgs* a, RadStream s) {
                     (const unsigned char*)gen_addr(w), (float*)gen_addr(y), (uint32_t)(M * R),
                     (uint32_t)R, (uint32_t)V, cap, cap > 0.0f ? 1.0f / cap : 0.0f, (long)K,
                     (long)gen_lm_row_bytes((int64_t)K));
+}
+
+// One candidate a wave, 16 waves a block, over a 2- to 6-bit IQR table head (t4 = TB=4).
+// The lookup table is loaded once per block into shared memory before branching on `gid >= 0`
+// so every thread executes the barrier unconditionally.
+template <uint32_t TB, class CH>
+__global__ __launch_bounds__(512) void logits_refine_score_iqr(
+    const unsigned short* __restrict__ X, const int* __restrict__ ID,
+    const unsigned char* __restrict__ W, float* __restrict__ L, uint32_t n, uint32_t R, uint32_t V,
+    float cap, float inv_cap, long K, long w_ld, long tab_off) {
+    if constexpr (CH::on) gen_chain_wait();
+    constexpr uint32_t kTab = 1u << TB;
+    __shared__ float s_tab[kTab];
+    const int8_t* const tab = (const int8_t*)(W + tab_off);
+    if (threadIdx.x < kTab) s_tab[threadIdx.x] = (float)tab[threadIdx.x];
+    gen_lds_barrier();
+
+    const int lane = threadIdx.x & (kW - 1);
+    const uint32_t j = blockIdx.x * 16u + threadIdx.x / kW;
+    const int gid = j < n ? ID[j] : -1;
+    if (gid >= 0) {
+        const uint32_t m = j / R;
+        const unsigned short* const xr = X + (size_t)m * K;
+        const unsigned char* const wr = W + (size_t)gid * w_ld;
+        const unsigned short* const sr = (const unsigned short*)(wr + (K / 8L) * (long)TB);
+        float acc = 0.0f;
+        if constexpr (TB == 4u) {
+            for (long kb = 0; kb < K; kb += 512L * kU) {
+                const long g0 = kb >> 7, ng = (K - kb) >> 7;
+                const uint32_t sl = (lane < 4 * kU && lane < ng) ? (uint32_t)sr[g0 + lane] : 0u;
+                uint2 cw[kU];
+                uint4 x0[kU], x1[kU];
+#pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const long k = kb + 512L * u + 16L * lane;
+                    if (kb + 512L * u < K) {
+                        cw[u] = *(const uint2*)(wr + (k >> 1));
+                        x0[u] = *(const uint4*)(xr + k);
+                        x1[u] = *(const uint4*)(xr + k + 8);
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    if (kb + 512L * u >= K) break;
+                    const uint32_t c[2] = { cw[u].x, cw[u].y };
+                    const uint32_t x[8] = { x0[u].x, x0[u].y, x0[u].z, x0[u].w,
+                                            x1[u].x, x1[u].y, x1[u].z, x1[u].w };
+                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint32_t wv = c[h];
+                        p0 = fmaf(s_tab[ wv        & 0xfu], bf16w_lo(x[4 * h + 0]), p0);
+                        p1 = fmaf(s_tab[(wv >>  4) & 0xfu], bf16w_hi(x[4 * h + 0]), p1);
+                        p2 = fmaf(s_tab[(wv >>  8) & 0xfu], bf16w_lo(x[4 * h + 1]), p2);
+                        p3 = fmaf(s_tab[(wv >> 12) & 0xfu], bf16w_hi(x[4 * h + 1]), p3);
+                        p0 = fmaf(s_tab[(wv >> 16) & 0xfu], bf16w_lo(x[4 * h + 2]), p0);
+                        p1 = fmaf(s_tab[(wv >> 20) & 0xfu], bf16w_hi(x[4 * h + 2]), p1);
+                        p2 = fmaf(s_tab[(wv >> 24) & 0xfu], bf16w_lo(x[4 * h + 3]), p2);
+                        p3 = fmaf(s_tab[(wv >> 28) & 0xfu], bf16w_hi(x[4 * h + 3]), p3);
+                    }
+                    const uint32_t s = (uint32_t)__shfl((int)sl, (lane >> 3) + 4 * u, 32);
+                    acc = fmaf((p0 + p1) + (p2 + p3), gen_bscale(s), acc);
+                }
+            }
+        } else {
+            constexpr uint32_t kMask = (1u << TB) - 1u;
+            for (long k0 = 16L * lane; k0 < K; k0 += 512L) {
+                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    float f[4];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const long bit = (k0 + 4 * d + q) * (long)TB;
+                        const uint32_t wv_b = (uint32_t)wr[bit >> 3] |
+                                              (uint32_t)wr[(bit >> 3) + 1] << 8;
+                        f[q] = s_tab[(wv_b >> (bit & 7)) & kMask];
+                    }
+                    p0 = fmaf(f[0], bf16_to_f32(xr[k0 + 4 * d + 0]), p0);
+                    p1 = fmaf(f[1], bf16_to_f32(xr[k0 + 4 * d + 1]), p1);
+                    p2 = fmaf(f[2], bf16_to_f32(xr[k0 + 4 * d + 2]), p2);
+                    p3 = fmaf(f[3], bf16_to_f32(xr[k0 + 4 * d + 3]), p3);
+                }
+                acc = fmaf((p0 + p1) + (p2 + p3), gen_bscale(sr[k0 >> 7]), acc);
+            }
+        }
+        acc = gen_wave_sum32(acc);
+        if (cap > 0.0f) acc = cap * softcap_fast_tanh(acc * inv_cap);
+        if (lane == 0) L[(size_t)m * V + gid] = acc;
+    }
+    if constexpr (CH::on) gen_chain_done();
+}
+
+extern "C" int gen_rad_logits_refine_iqr(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *w = gen_opt(a, 1), *c = gen_opt(a, 2), *p = gen_opt(a, 3),
+                    *b = gen_opt(a, 4), *id = gen_opt(a, 5), *y = gen_opt(a, 6);
+    if (!x || !w || !c || !id || !y || (b && !p)) return GEN_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || !gen_iqr::is_weight_dtype(w->dtype) ||
+        !gen_iqr::lm_built(w->dtype & gen_iqr::kWordMask) || c->dtype != RAD_BF16 ||
+        id->dtype != RAD_I32 || y->dtype != RAD_F32 ||
+        (b && b->dtype != RAD_I32 && b->dtype != RAD_U32))
+        return GEN_NO(RAD_E_DTYPE);
+    if (!gen_contig(x) || !gen_contig(c) || !gen_contig(id) || !gen_contig(y) || !gen_contig(w) ||
+        (p && !gen_contig(p)) || (b && !gen_contig(b)))
+        return GEN_NO(RAD_E_STRIDE);
+    const long long K = gen_geti_or(a, "n_embd", 0), V = gen_geti_or(a, "n_vocab", 0),
+                    R = gen_geti_or(a, "R", 0), M = x->shape[0];
+    if (M < 1 || R < 1 || R > (long long)kMaxR || R % kS || K < 512 || K % 512 ||
+        V < 64 * kS || V % 64 || V > 65536 * kS)
+        return GEN_NO(RAD_E_SHAPE);
+    if (gen_numel(x) < M * K || gen_numel(c) < M * V || gen_numel(id) < M * R || gen_numel(y) < M * V ||
+        (p && gen_numel(p) * 4 < M * (long long)sizeof(RadSampleParams)))
+        return GEN_NO(RAD_E_SHAPE);
+    const gen_iqr::Form tf = gen_iqr::form(w->dtype & gen_iqr::kWordMask);
+    const long w_ld = (long)gen_iqr::lm_row(tf, (int64_t)K);
+    const long tab_off = (long)gen_iqr::lm_tab(tf, (int64_t)V, (int64_t)K);
+    const float cap = (float)gen_getf(a, "cap", 0.0);
+    const float inv_cap = cap > 0.0f ? 1.0f / cap : 0.0f;
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const int rc = GEN_EMIT(s, ch ? logits_refine_pick<r4dchain> : logits_refine_pick<GenUnchained>,
+                            dim3((unsigned)(M * kS)), dim3(kT), 0, (const unsigned short*)gen_addr(c),
+                            (const RadSampleParams*)(p ? gen_addr(p) : 0),
+                            (const uint32_t*)(b ? gen_addr(b) : 0), (int*)gen_addr(id),
+                            (float*)gen_addr(y), (uint32_t)R, (uint32_t)V,
+                            b ? (int)(gen_numel(b) / (V / 32)) : 0);
+    if (rc) return rc;
+#define GEN_RF_SCORE(TB_, CH_)                                                                     \
+    GEN_EMIT(s, (logits_refine_score_iqr<TB_, CH_>), dim3((unsigned)((M * R + 15) / 16)),          \
+             dim3(512), 0, (const unsigned short*)gen_addr(x), (const int*)gen_addr(id),           \
+             (const unsigned char*)gen_addr(w), (float*)gen_addr(y), (uint32_t)(M * R),            \
+             (uint32_t)R, (uint32_t)V, cap, inv_cap, (long)K, w_ld, tab_off)
+#define GEN_RF_EMIT(TB_) (ch ? GEN_RF_SCORE(TB_, r4dchain) : GEN_RF_SCORE(TB_, GenUnchained))
+    const int rc2 = tf.bits == 2u ? GEN_RF_EMIT(2u) : tf.bits == 3u ? GEN_RF_EMIT(3u)
+                  : tf.bits == 4u ? GEN_RF_EMIT(4u) : tf.bits == 5u ? GEN_RF_EMIT(5u)
+                  : tf.bits == 6u ? GEN_RF_EMIT(6u) : GEN_NO(RAD_E_DTYPE);
+#undef GEN_RF_EMIT
+#undef GEN_RF_SCORE
+    return rc2;
 }
