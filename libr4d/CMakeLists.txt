@@ -38,6 +38,29 @@ endif()
 # adapter: every entry point takes `(const RadArgs*, RadStream)` and sits beside its kernel. The
 # plugin links rad_abi only, like one written out of tree.
 
+option(RAD_R4D_MUSE_ONLY "Build only the libr4d HIP units and rows needed by Muse-Glimmer-1.5" OFF)
+if(RAD_R4D_MUSE_ONLY)
+  set(R4D_UNITS
+    "r4d_attn_dense_bf16|"
+    "r4d_attn_paged_h128_gqa16|"
+    "r4d_attn_paged_h128_gqa16w|"
+    "r4d_attn_paged_h128_gqa4|"
+    "r4d_attn_paged_h256_gqa6|"
+    "r4d_attn_paged_window|"
+    "r4d_attn_prefill_h128_i8x2|"
+    "r4d_dflash_conv_fused|"
+    "r4d_fused_quant|"
+    "r4d_gemm_bf16_nt_m16|"
+    "r4d_gemm_bf16_nt_m64|"
+    "r4d_gemm_i8a8|"
+    "r4d_gemm_iqr|"
+    "r4d_gemm_w2a8_nt|"
+    "r4d_keyed|"
+    "r4d_logits_gemm_i8|"
+    "r4d_norm_junction|"
+    "r4d_quant_act_fp8|"
+  )
+else()
 set(R4D_UNITS
   "r4d_attn_paged_h256_gqa6|"
   "r4d_attn_paged_h128_gqa4|"
@@ -253,6 +276,7 @@ set(R4D_UNITS
   "r4d_dfly|"
   "r4d_idx_util|"
 )
+endif()
 
 set(R4D_SRC "")
 foreach(u ${R4D_UNITS})
@@ -287,7 +311,7 @@ list(APPEND R4D_DECLARATION ${R4D_HSIMD_OBJS})
 # The native-block GEMMs' layout (planes -> llama.cpp's blocks) uses libquant's one definition of the
 # blocks, compiled in when libquant's sources are beside libr4d (in radiance's tree).
 set(R4D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
-if(EXISTS ${R4D_GGML_DIR}/lq_ggml_planes.cpp)
+if(NOT RAD_R4D_MUSE_ONLY AND EXISTS ${R4D_GGML_DIR}/lq_ggml_planes.cpp)
   list(APPEND R4D_DECLARATION r4d_ds41_ggml_layout.cpp ${R4D_GGML_DIR}/lq_ggml_planes.cpp
        ${R4D_GGML_DIR}/lq_ggml_dequant.cpp ${R4D_GGML_DIR}/lq_ggml_tables.cpp)
   set(R4D_HAVE_GGML 1)
@@ -299,6 +323,9 @@ rad_add_plugin(libr4d kernels
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+if(RAD_R4D_MUSE_ONLY)
+  target_compile_definitions(libr4d PRIVATE RAD_R4D_MUSE_ONLY=1)
+endif()
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})

@@ -72,6 +72,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -204,23 +205,29 @@ struct MuseVisionLinear {
                    ? RAD_OK : RAD_E_INVAL;
     }
 
-    void step(RadCtx* c, int64_t rows) const {
+    void step_slice(RadCtx* c, int64_t rows, const RadOperand& in_op, const RadOperand& out_op,
+                    const RadOperand& res_op) const {
         if (!quant) {
             if (bias)
-                RAD_ISSUE_N(c, op, rows, brows(x, rows), RAD_W(w), RAD_W(bias),
-                            residual ? brows(residual, rows) : RAD_NONE, brows(y, rows));
+                RAD_ISSUE_N(c, op, rows, in_op, RAD_W(w), RAD_W(bias),
+                            residual ? res_op : RAD_NONE, out_op);
             else
-                RAD_ISSUE_N(c, op, rows, brows(x, rows), RAD_W(w), brows(y, rows));
+                RAD_ISSUE_N(c, op, rows, in_op, RAD_W(w), out_op);
             return;
         }
-        RAD_ISSUE_N(c, op_q, rows, brows(x, rows), brows(a.q, rows), brows(a.s, rows));
+        const RadOperand tmp_op = residual ? brows(tmp, rows) : out_op;
+        RAD_ISSUE_N(c, op_q, rows, in_op, brows(a.q, rows), brows(a.s, rows));
         /* a_sum and b_ref are the schema's optional tail; this grid reads neither. */
         RAD_ISSUE_N(c, op, rows, brows(a.q, rows), brows(a.s, rows), RAD_W(w), RAD_W(ws),
-                    brows(tmp, rows), RAD_NONE, RAD_NONE);
-        if (op_bias) RAD_ISSUE_N(c, op_bias, rows, brows(tmp, rows), RAD_W(bias), brows(tmp, rows));
-        if (op_gelu) RAD_ISSUE_N(c, op_gelu, rows, brows(tmp, rows), brows(tmp, rows));
-        if (op_add) RAD_ISSUE_N(c, op_add, rows, brows(tmp, rows), brows(residual, rows),
-                                brows(y, rows));
+                    tmp_op, RAD_NONE, RAD_NONE);
+        if (op_bias) RAD_ISSUE_N(c, op_bias, rows, tmp_op, RAD_W(bias), tmp_op);
+        if (op_gelu) RAD_ISSUE_N(c, op_gelu, rows, tmp_op, tmp_op);
+        if (op_add) RAD_ISSUE_N(c, op_add, rows, tmp_op, res_op, out_op);
+    }
+
+    void step(RadCtx* c, int64_t rows) const {
+        step_slice(c, rows, brows(x, rows), brows(y, rows),
+                   residual ? brows(residual, rows) : RAD_NONE);
     }
 };
 
@@ -229,7 +236,7 @@ struct MuseTower {
      * adapter's widths are top-level keys of the family config. */
     int64_t depth = 0, width = 0, heads = 0, head_dim = 0, ff = 0, patch = 0, temporal = 0;
     int64_t merge = 0, side = 0, npos = 0, proj_ff = 0, out_hidden = 0, n_embd = 0;
-    int64_t patch_dim = 0, P = 0;
+    int64_t patch_dim = 0, P = 0, chunk = 0;
     int64_t video_compression = 1, video_pool = 1;
     double  eps = 1e-5;          /* ln_pre / ln_post; the blocks hard-code 1e-5 */
     float   theta = 10000.0f;
@@ -241,15 +248,17 @@ struct MuseTower {
         rad_weight n1w = 0, n1b = 0, n2w = 0, n2b = 0;
         MuseVisionLinear qkv, proj, up, down;
         rad_op ln1 = 0, rope = 0, attn = 0, ln2 = 0;
+        rad_buf b_qkv = 0, b_att = 0, b_h_qkv = 0, b_h_post = 0, b_ff = 0;
+        MuseVisionAct a_w_qkv{}, a_w_post{}, a_ff{};
         int64_t max_seg = 0;   /* the kernel band's longest segment */
     };
     std::vector<Layer> L;
     rad_weight w_patch = 0, w_pos = 0, lw_pre = 0, lb_pre = 0, lw_post = 0, lb_post = 0;
     MuseVisionLinear a1, a2, proj;
-    MuseVisionAct a_width, a_ff, a_merged, a_projector;
+    MuseVisionAct a_merged, a_projector;
     rad_op op_patch = 0, op_pos = 0, op_lpre = 0, op_wo = 0, op_gidx = 0, op_ginv = 0;
     rad_op op_lpost = 0, op_merge = 0, op_vpool = 0, op_vmerge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
-    rad_buf b_x = 0, b_h = 0, b_p = 0, b_qkv = 0, b_att = 0, b_ff = 0;
+    rad_buf b_x_in = 0, b_x_out = 0, b_p = 0;
     rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0, b_vcrd = 0;
     rad_buf b_mh = 0, b_m1 = 0, b_m2 = 0, b_out = 0;
     mutable std::vector<int32_t> host_vcrd;
@@ -504,39 +513,42 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                               { nm.ckpt("model.vision_projection.weight") }));
     if (!w_patch || !w_pos || !lw_pre || !lb_pre || !lw_post || !lb_post) return RAD_E_INVAL;
 
-    /* ---- activations. `mh` holds the merged rows: `pixtral_merge` folds each 2x2 block's four
-     * patch rows into one row of mm * width in the reference's pixel_shuffle layout, and the
-     * adapter's first layer reads it. */
-    b_x   = decl_b(b, nm.f("v.x"),   RAD_BF16, { P, width });
-    b_h   = decl_b(b, nm.f("v.h"),   RAD_BF16, { P, width });
-    b_p   = decl_b(b, nm.f("v.p"),   RAD_BF16, { P, width });
-    b_qkv = decl_b(b, nm.f("v.qkv"), RAD_BF16, { P, 3 * width });
-    b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width });
-    b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
-    b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
-    b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
+    /* Row-independent block ops (ln1+qkv, proj, ln2+up+down) process `chunk` patches at a time so
+     * b_ff, a_ff, b_h, and a_width stay ~10x smaller at 1080p (mm-max-patches 10816), fitting the
+     * entire vision tower underneath the text trunk's arena. RADIANCE_MUSE_VIS_CHUNK=0 disables. */
+    {
+        int64_t want = 1024;
+        if (const char* e = std::getenv("RADIANCE_MUSE_VIS_CHUNK")) {
+            char* end = nullptr;
+            const long long n = std::strtoll(e, &end, 10);
+            if (!*end && n >= 0) want = (int64_t)n;
+        }
+        chunk = (want <= 0 || want >= P) ? P : std::max<int64_t>(128, want);
+    }
+
+    /* ---- activations. `b_x_in` ends before the layer loop, `b_x_out` begins after it, and each
+     * layer's qkv/att/ff/h scratch is declared per layer so MLP and pre-attention scratch never
+     * stay live alongside `b_qkv` + `b_att` during `attn_dense`. */
+    b_x_in  = decl_b(b, nm.f("v.x_in"),  RAD_BF16, { P, width });
+    b_x_out = decl_b(b, nm.f("v.x_out"), RAD_BF16, { P, width });
+    b_p     = decl_b(b, nm.f("v.p"),     RAD_BF16, { P, width });
+    b_idx   = decl_b(b, nm.f("v.idx"),   RAD_I32,  { P });
+    b_inv   = decl_b(b, nm.f("v.inv"),   RAD_I32,  { P });
     /* The position and video-coordinate planes have a fixed row count and a column count that
      * scales with the step: keep their declared width at the real pass's maximum so a sizing
      * declare changes only extent 0 (the arena level rule). */
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, ctx->max_enc_patches });
-    b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32,
+    b_pos   = decl_b(b, nm.f("v.pos"),   RAD_I32,  { 2, ctx->max_enc_patches });
+    b_cuw   = decl_b(b, nm.f("v.cuw"),   RAD_I32,  { P + 1 });
+    b_vcrd  = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32,
                                      { 4, ctx->max_enc_patches / mm }) : 0;
-    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
-    b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
-    b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });
-    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
-    if (!b_x || !b_h || !b_p || !b_qkv || !b_att || !b_ff || !b_idx || !b_inv || !b_pos || !b_cuw ||
+    b_mh    = decl_b(b, nm.f("v.mh"),    RAD_BF16, { R, mm * width });
+    b_m1    = decl_b(b, nm.f("v.m1"),    RAD_BF16, { R, proj_ff });
+    b_m2    = decl_b(b, nm.f("v.m2"),    RAD_BF16, { R, proj_ff });
+    b_out   = decl_b(b, nm.f("v.out"),   RAD_BF16, { R, n_embd });
+    if (!b_x_in || !b_x_out || !b_p || !b_idx || !b_inv || !b_pos || !b_cuw ||
         (video_pool > 1 && !b_vcrd) || !b_mh || !b_m1 || !b_m2 || !b_out)
         return RAD_E_INVAL;
 
-    bool width_i8 = false, ff_i8 = false;
-    for (const Layer& l : L) {
-        width_i8 |= l.qkv.quant || l.proj.quant || l.up.quant;
-        ff_i8 |= l.down.quant;
-    }
-    if (width_i8) RAD_ARCH_TRY(a_width.declare(b, nm, "v.i8_width", P, width));
-    if (ff_i8) RAD_ARCH_TRY(a_ff.declare(b, nm, "v.i8_ff", P, ff));
     if (a1.quant) RAD_ARCH_TRY(a_merged.declare(b, nm, "v.i8_merged", R, mm * width));
     if (a2.quant || proj.quant)
         RAD_ARCH_TRY(a_projector.declare(b, nm, "v.i8_projector", R, proj_ff));
@@ -562,13 +574,13 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", width),
                                        RAD_INT("K", patch_dim), RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(w_patch)),
-                  {}, { b_x });
+                  {}, { b_x_in });
     op_pos   = rw(b, RAD_OP(b, "grid_embed_pad",
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                        RAD_INT("side", side), RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(w_pos)),
-                  { b_x }, { b_x });
-    op_lpre  = rw(b, lnorm(P, width, eps, lw_pre, lb_pre), { b_x }, { b_h });
+                  { b_x_in }, { b_x_in });
+    op_lpre  = rw(b, lnorm(P, width, eps, lw_pre, lb_pre), { b_x_in }, { b_x_in });
     op_wo    = rw(b, RAD_OP(b, "window_order",
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("window", side)),
                             RAD_NOWEIGHTS),
@@ -577,10 +589,25 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                  { b_h, b_idx }, { b_p });
-    for (Layer& l : L) {
-        l.ln1  = rw(b, lnorm(P, width, 1e-5, l.n1w, l.n1b), { b_p }, { b_h });
-        RAD_ARCH_TRY(l.qkv.ops(b, P, b_h, b_qkv, a_width));
+                  { b_x_in, b_idx }, { b_p });
+    for (size_t li = 0; li < L.size(); ++li) {
+        Layer& l = L[li];
+        const int idx = (int)li;
+        l.b_qkv    = decl_b(b, nm.f("v.l%d.qkv", idx),    RAD_BF16, { P, 3 * width });
+        l.b_att    = decl_b(b, nm.f("v.l%d.att", idx),    RAD_BF16, { P, width });
+        l.b_h_qkv  = decl_b(b, nm.f("v.l%d.h_qkv", idx),  RAD_BF16, { chunk, width });
+        l.b_h_post = decl_b(b, nm.f("v.l%d.h_post", idx), RAD_BF16, { chunk, width });
+        l.b_ff     = decl_b(b, nm.f("v.l%d.ff", idx),     RAD_BF16, { chunk, ff });
+        if (!l.b_qkv || !l.b_att || !l.b_h_qkv || !l.b_h_post || !l.b_ff) return RAD_E_INVAL;
+        if (l.qkv.quant)
+            RAD_ARCH_TRY(l.a_w_qkv.declare(b, nm, nm.f("v.l%d.i8_qkv", idx), chunk, width));
+        if (l.proj.quant || l.up.quant)
+            RAD_ARCH_TRY(l.a_w_post.declare(b, nm, nm.f("v.l%d.i8_post", idx), chunk, width));
+        if (l.down.quant)
+            RAD_ARCH_TRY(l.a_ff.declare(b, nm, nm.f("v.l%d.i8_ff", idx), chunk, ff));
+
+        l.ln1  = rw(b, lnorm(chunk, width, 1e-5, l.n1w, l.n1b), { b_p }, { l.b_h_qkv });
+        RAD_ARCH_TRY(l.qkv.ops(b, chunk, l.b_h_qkv, l.b_qkv, l.a_w_qkv));
         l.rope = rw(b, RAD_OP(b, "rope",
                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", head_dim),
                                          RAD_INT("n_head", heads), RAD_INT("n_head_kv", heads),
@@ -589,26 +616,26 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                                          RAD_INT("rotary_dim", head_dim),
                                          RAD_STR("sections", sec)),
                               RAD_NOWEIGHTS),
-                    { b_qkv, b_pos }, { b_qkv });
+                    { l.b_qkv, b_pos }, { l.b_qkv });
         /* A window layer's segment bounds are the order op's per-window cu; a full layer's are
          * the pass's frame bounds, raw (the permutation is within frames, so they read the same
          * values in permuted order). */
         l.attn = rw(b, attn_op(l.max_seg),
-                    l.full ? std::initializer_list<rad_buf>{ b_qkv }
-                           : std::initializer_list<rad_buf>{ b_qkv, b_cuw },
-                    { b_att });
-        /* b_h is the norm output qkv already consumed, so the residual GEMM may stage there. */
-        RAD_ARCH_TRY(l.proj.ops(b, P, b_att, b_p, a_width, b_p, b_h));
-        l.ln2  = rw(b, lnorm(P, width, 1e-5, l.n2w, l.n2b), { b_p }, { b_h });
-        RAD_ARCH_TRY(l.up.ops(b, P, b_h, b_ff, a_width, 0, 0, "gelu"));
-        RAD_ARCH_TRY(l.down.ops(b, P, b_ff, b_p, a_ff, b_p, b_h));
+                    l.full ? std::initializer_list<rad_buf>{ l.b_qkv }
+                           : std::initializer_list<rad_buf>{ l.b_qkv, b_cuw },
+                    { l.b_att });
+        /* l.b_h_post is only live after attn_dense finishes, never overlapping l.b_qkv. */
+        RAD_ARCH_TRY(l.proj.ops(b, chunk, l.b_att, b_p, l.a_w_post, b_p, l.b_h_post));
+        l.ln2  = rw(b, lnorm(chunk, width, 1e-5, l.n2w, l.n2b), { b_p }, { l.b_h_post });
+        RAD_ARCH_TRY(l.up.ops(b, chunk, l.b_h_post, l.b_ff, l.a_w_post, 0, 0, "gelu"));
+        RAD_ARCH_TRY(l.down.ops(b, chunk, l.b_ff, b_p, l.a_ff, b_p, l.b_h_post));
     }
     op_ginv  = rw(b, RAD_OP(b, "gather_rows",
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                  { b_p, b_inv }, { b_x });
-    op_lpost = rw(b, lnorm(P, width, eps, lw_post, lb_post), { b_x }, { b_x });
+                  { b_p, b_inv }, { b_x_out });
+    op_lpost = rw(b, lnorm(P, width, eps, lw_post, lb_post), { b_x_out }, { b_x_out });
     /* The reference's pixel_shuffle: each 2x2 block's four patches fold into one row with the
      * channels interleaved (block, channel, sub-patch), which is `pixtral_merge`'s layout. A view
      * over four consecutive rows cannot produce it: the concatenated form is a different tensor. */
@@ -616,23 +643,24 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                        RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                  { b_x }, { b_mh });
+                  { b_x_out }, { b_mh });
     op_vpool = 0;
     op_vmerge = 0;
     if (video_pool > 1) {
         /* Muse Glimmer 1.5 compressed video: fold each 2x2 patch block with op_merge into
          * channel-major [P/4, 4*width], average the 4 consecutive spatial entries per channel in
-         * f32 back to [P/4, width] with pool_cols, then fold the pooled grid with op_vmerge. */
+         * f32 back to [P/4, width] with pool_cols into b_x_out (dead after op_merge, sized P >= R),
+         * then fold the pooled grid with op_vmerge. */
         op_vpool  = rw(b, RAD_OP(b, "pool_cols",
                                  RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", mm * width),
                                             RAD_INT("k", mm), RAD_STR("dtype", "bf16")),
                                  RAD_NOWEIGHTS),
-                       { b_mh }, { b_h });
+                       { b_mh }, { b_x_out });
         op_vmerge = rw(b, RAD_OP(b, "pixtral_merge",
                                  RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", width),
                                             RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
                                  RAD_NOWEIGHTS),
-                       { b_h, b_vcrd }, { b_mh });
+                       { b_x_out, b_vcrd }, { b_mh });
         if (!op_vpool || !op_vmerge) return RAD_E_INVAL;
         host_vcrd.assign((size_t)(4 * R), 0);
     }
@@ -793,43 +821,52 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
     pos.rows = 2;
     pos.cols = Pn;
 
-    RAD_ISSUE_N(c, op_patch, Pn, pix, RAD_W(w_patch), brows(b_x, Pn));
-    RAD_ISSUE_N(c, op_pos, Pn, brows(b_x, Pn), RAD_W(w_pos), crd);
-    muse_tap(c, "v.patchpos", b_x, Pn, width);
-    RAD_ISSUE_N(c, op_lpre, Pn, brows(b_x, Pn), RAD_W(lw_pre), RAD_W(lb_pre), brows(b_h, Pn));
-    muse_tap(c, "v.lnpre", b_h, Pn, width);
+    RAD_ISSUE_N(c, op_patch, Pn, pix, RAD_W(w_patch), brows(b_x_in, Pn));
+    RAD_ISSUE_N(c, op_pos, Pn, brows(b_x_in, Pn), RAD_W(w_pos), crd);
+    muse_tap(c, "v.patchpos", b_x_in, Pn, width);
+    RAD_ISSUE_N(c, op_lpre, Pn, brows(b_x_in, Pn), RAD_W(lw_pre), RAD_W(lb_pre), brows(b_x_in, Pn));
+    muse_tap(c, "v.lnpre", b_x_in, Pn, width);
     RAD_ISSUE_N(c, op_wo, Pn, crd, cu, brows(b_idx, Pn), brows(b_inv, Pn), pos, cuw);
-    RAD_ISSUE_N(c, op_gidx, Pn, brows(b_h, Pn), brows(b_idx, Pn), brows(b_p, Pn));
+    RAD_ISSUE_N(c, op_gidx, Pn, brows(b_x_in, Pn), brows(b_idx, Pn), brows(b_p, Pn));
     for (size_t li = 0; li < L.size(); ++li) {
         const Layer& l = L[li];
-        RAD_ISSUE_N(c, l.ln1, Pn, brows(b_p, Pn), RAD_W(l.n1w), RAD_W(l.n1b), brows(b_h, Pn));
-        l.qkv.step(c, Pn);
-        RAD_ISSUE_N(c, l.rope, Pn, brows(b_qkv, Pn), pos);
+        for (int64_t r0 = 0; r0 < Pn; r0 += chunk) {
+            const int64_t rc = std::min(chunk, Pn - r0);
+            RAD_ISSUE_N(c, l.ln1, rc, brow_slice(b_p, r0, rc, width), RAD_W(l.n1w), RAD_W(l.n1b),
+                        brows(l.b_h_qkv, rc));
+            l.qkv.step_slice(c, rc, brows(l.b_h_qkv, rc), brow_slice(l.b_qkv, r0, rc, 3 * width),
+                             RAD_NONE);
+        }
+        RAD_ISSUE_N(c, l.rope, Pn, brows(l.b_qkv, Pn), pos);
         RAD_ISSUE_N(c, l.attn, Pn,
-                    bcol(b_qkv, 0, width, Pn), bcol(b_qkv, width, width, Pn),
-                    bcol(b_qkv, 2 * width, width, Pn),
-                    l.full ? cu : cuw, brows(b_att, Pn));
-        l.proj.step(c, Pn);
-        RAD_ISSUE_N(c, l.ln2, Pn, brows(b_p, Pn), RAD_W(l.n2w), RAD_W(l.n2b), brows(b_h, Pn));
-        l.up.step(c, Pn);
-        l.down.step(c, Pn);
+                    bcol(l.b_qkv, 0, width, Pn), bcol(l.b_qkv, width, width, Pn),
+                    bcol(l.b_qkv, 2 * width, width, Pn),
+                    l.full ? cu : cuw, brows(l.b_att, Pn));
+        for (int64_t r0 = 0; r0 < Pn; r0 += chunk) {
+            const int64_t rc = std::min(chunk, Pn - r0);
+            const RadOperand p_sl = brow_slice(b_p, r0, rc, width);
+            l.proj.step_slice(c, rc, brow_slice(l.b_att, r0, rc, width), p_sl, p_sl);
+            RAD_ISSUE_N(c, l.ln2, rc, p_sl, RAD_W(l.n2w), RAD_W(l.n2b), brows(l.b_h_post, rc));
+            l.up.step_slice(c, rc, brows(l.b_h_post, rc), brows(l.b_ff, rc), RAD_NONE);
+            l.down.step_slice(c, rc, brows(l.b_ff, rc), p_sl, p_sl);
+        }
         if (li == 0) muse_tap(c, "v.blk0", b_p, Pn, width);
         if (li + 1 == L.size()) muse_tap(c, "v.blkL", b_p, Pn, width);
     }
-    RAD_ISSUE_N(c, op_ginv, Pn, brows(b_p, Pn), brows(b_inv, Pn), brows(b_x, Pn));
-    muse_tap(c, "v.ginv", b_x, Pn, width);
+    RAD_ISSUE_N(c, op_ginv, Pn, brows(b_p, Pn), brows(b_inv, Pn), brows(b_x_out, Pn));
+    muse_tap(c, "v.ginv", b_x_out, Pn, width);
     /* ln_post over the P patches, then (for compressed video) 2x2 spatial average pooling,
      * then the reference's pixel_shuffle into merged rows. */
-    RAD_ISSUE_N(c, op_lpost, Pn, brows(b_x, Pn), RAD_W(lw_post), RAD_W(lb_post), brows(b_x, Pn));
-    muse_tap(c, "v.lnpost", b_x, Pn, width);
+    RAD_ISSUE_N(c, op_lpost, Pn, brows(b_x_out, Pn), RAD_W(lw_post), RAD_W(lb_post),
+                brows(b_x_out, Pn));
+    muse_tap(c, "v.lnpost", b_x_out, Pn, width);
     if (!vpool) {
-        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
+        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x_out, Pn), crd, brows(b_mh, Rn));
     } else {
-        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, P_pool));
-        RAD_ISSUE_N(c, op_vpool, P_pool, brows(b_mh, P_pool), brows(b_h, P_pool));
-        muse_tap(c, "v.vpool", b_h, P_pool, width);
-        /* Stage b_vcrd after op_merge/op_vpool: b_vcrd is only read by op_vmerge, so the arena
-         * planner may alias it with v.x (whose lifetime ended at op_merge). */
+        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x_out, Pn), crd, brows(b_mh, P_pool));
+        RAD_ISSUE_N(c, op_vpool, P_pool, brows(b_mh, P_pool), brows(b_x_out, P_pool));
+        muse_tap(c, "v.vpool", b_x_out, P_pool, width);
+        /* Stage b_vcrd after op_merge/op_vpool before op_vmerge reads it. */
         void* p_vcrd = rad_buf_ptr(c, b_vcrd);
         if (!p_vcrd || rad_memcpy_async(p_vcrd, host_vcrd.data(),
                                         (int64_t)(host_vcrd.size() * sizeof(int32_t)),
@@ -840,7 +877,7 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
         RadOperand vcrd = RAD_B(b_vcrd);
         vcrd.rows = 4;
         vcrd.cols = P_pool;
-        RAD_ISSUE_N(c, op_vmerge, P_pool, brows(b_h, P_pool), vcrd, brows(b_mh, Rn));
+        RAD_ISSUE_N(c, op_vmerge, P_pool, brows(b_x_out, P_pool), vcrd, brows(b_mh, Rn));
     }
     muse_tap(c, "v.merge", b_mh, Rn, mm * width);
     a1.step(c, Rn);
