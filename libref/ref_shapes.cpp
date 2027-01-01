@@ -2534,7 +2534,7 @@ SHAPE_FN(rmsnorm_quant_fp8) {
 SHAPE_FN(gated_quant_fp8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
-    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n })
+    return Opd().t(D, { M, 2 * n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
         .finish("gated_quant_fp8", operand, out);
 }
 
@@ -2977,6 +2977,19 @@ SHAPE_FN(sample_mask) {
     Opd o;
     if (sample_vocab_opd(p, n_p, 0, 1, &M, &nv, o) < 0) return RAD_E_UNSUPPORTED;
     return o.i32({ M, (nv + 31) / 32 }).finish("sample_mask", operand, out);
+}
+
+/* The coarse scores are a draw of their own, not the head's: the op's answer is defined for any.
+ * About half the rows carry a mask (sample_params), as in a step that mixes requests. */
+SHAPE_FN(logits_refine) {
+    const int64_t M = G("M"), nv = G("n_vocab"), ne = G("n_embd"), R = G("R");
+    if (M <= 0 || nv <= 0 || ne <= 0 || R <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne }).f32({ nv, ne }).t(D, { M, nv });
+    sample_params(o, M, 0, M);
+    return o.i32({ M, (nv + 31) / 32 }).i32({ M, R }).f32({ M, nv })
+        .finish("logits_refine", operand, out);
 }
 
 SHAPE_FN(sample_logit_bias) {
@@ -4695,6 +4708,7 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_I8, { M, n });        /* q */
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
+    o.skip();                               /* live (optional dynamic row cap) */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
 }
 

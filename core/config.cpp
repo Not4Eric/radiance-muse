@@ -843,14 +843,18 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram: where the encoder towers live (the\n"
-                "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory beside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache",
+                "vram (default) | ram | disk: where the encoder towers live\n"
+                "                                    (the vision tower; the audio encoder too). ram pins them in\n"
+                "                                    host memory beside --host-pool-mib, read over the link once\n"
+                "                                    an image, and gives their VRAM to the KV cache. disk keeps\n"
+                "                                    them in the container and reads them into host memory for\n"
+                "                                    each encode, then releases it: no VRAM and no host memory\n"
+                "                                    between images, at the cost of the read on the first one",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
-                    if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                        RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v); return false;
+                    if (!parse_table_placement(v, &p) ||
+                        (p != TablePlacement::Ram && p != TablePlacement::Vram && p != TablePlacement::Disk)) {
+                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
                     }
                     c->tower_placement = p; return true;
                 },
@@ -1159,6 +1163,29 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    nearest at the deepest snapshot, up to a chunk less to\n"
                 "                                    re-prefill",
                 &Config::prefix_exact, "exact", "nearest"),
+        opt_custom("--checkpoint-inside", "MODE",
+                "auto (default) | on | off -- checkpoint-interval snapshots\n"
+                "                                    of a prefill alone in its step taken inside its chunk, so\n"
+                "                                    the chunk is not split at every interval. auto: under\n"
+                "                                    --prefix-resume nearest where the model serves it; on:\n"
+                "                                    under exact too (a hit is then bit-identical only where\n"
+                "                                    the model's prefill is partition-invariant); off: split",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if      (!std::strcmp(v, "auto")) c->checkpoint_inside = -1;
+                    else if (!std::strcmp(v, "on"))   c->checkpoint_inside = 1;
+                    else if (!std::strcmp(v, "off"))  c->checkpoint_inside = 0;
+                    else { RAD_ERR("--checkpoint-inside takes auto, on or off, not '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    return std::string(c.checkpoint_inside > 0 ? "on" : c.checkpoint_inside == 0 ? "off" : "auto");
+                }),
+        opt_bool("--reply-snapshot", "MODE",
+                "off (default) | on -- on a model with sliding-window attention, also\n"
+                "                                    snapshot the window where a reply ends, so a next turn that\n"
+                "                                    carries the reply resumes there instead of computing the\n"
+                "                                    reply again. Needs --prefix-resume nearest; one GPU",
+                &Config::reply_snapshot, "on", "off", "off or on"),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
                 &Config::checkpoint_policy, { "geometric-backoff", "tip-only", "keep-all" },
@@ -1274,7 +1301,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_adaptive, "adaptive", "fixed", "fixed or adaptive"),
         opt_int_z("--draft-depth-max", "N", "--draft-depth adaptive: the deepest chain (default 0 =\nnum-speculative-tokens)",
                 &Config::draft_depth_max, 0, 16, "auto"),
-        opt_int("--draft-depth-min", "N", "--draft-depth adaptive: rounds that always run (default 1)",
+        opt_int("--draft-depth-min", "N",
+                "--draft-depth adaptive: rounds that always run (default 1). A\n"
+                "serial head runs no more than these behind a step with one\n"
+                "sequence that verified a lookup (--draft-suffix, --draft-hybrid),\n"
+                "or --draft-depth-load-min, when larger, if the load-aware rule\ndecides it",
                 &Config::draft_depth_min, 1, 16),
         opt_prob("--draft-depth-stop", "P",
                 "--draft-depth adaptive: the chain goes on while its confidence\nis at least P (default 0.85)",
@@ -1606,8 +1637,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::video_max_frame_tokens, 0, INT32_MAX, "the container's"),
         opt_opt_i("--image-tokens", "N",
                 "a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120,\n"
-                "                                    which a request's `image_tokens` overrides; GLM-5.3: the most tokens an\n"
-                "                                    image becomes, at most --mm-max-patches / 4; default the container's)",
+                "                                    which a request's `image_tokens` overrides; GLM-5.3 and Muse Glimmer: the\n"
+                "                                    most tokens an image becomes, at most --mm-max-patches / 4; default the container's)",
                 &Config::image_tokens, 1, INT32_MAX, "the container's"),
         opt_opt_i("--max-source-pixels", "N",
                 "the largest image or video frame the decoder accepts, before any resize\n"
@@ -1787,6 +1818,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    set stays resident while the rest streams. 0 is off",
                 &Config::expert_pin_top, "a fraction",
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
+        opt_prob("--heat-decay", "F",
+                "per-step decay factor in [0, 1] for the dynamic expert placement\n"
+                "                                    heat engine (default 0.985, ~46-step half-life). Lower values\n"
+                "                                    (e.g. 0.90) adapt faster under speculative decoding where one step\n"
+                "                                    covers several tokens",
+                &Config::heat_decay, "a decay factor",
+                [](const Config& c) { return fmt("%.4g", c.heat_decay); }),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"

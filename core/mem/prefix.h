@@ -574,15 +574,21 @@ public:
     bool    is_checkpoint(int64_t pos) const { return interval_ > 0 && pos > 0 && pos % interval_ == 0; }
 
     /* Reserve a snapshot slot for `session` at `pos`. When the store is full, applies the
-     * retention policy, then evicts the least recently used snapshot (a use is its reservation or
-     * a lookup resuming from it), a tip like any other. A snapshot handed out this step is never
-     * released, by retention or eviction: its admission restores from the slot ahead of the step.
+     * retention policy, then evicts by rung-weighted chain age: a use is its reservation, a lookup
+     * resuming from it, or a chain-wide stamp of its blocks, and resume points (a session's tip
+     * and latest resumed anchor) outlive interior ladder rungs of active chains while stale
+     * chains age out first. A snapshot handed out this step is never released, by retention or
+     * eviction: its admission restores from the slot ahead of the step.
      * Nor is one this call reserved and commit_checkpoint has not yet committed: the engine saves
      * into the slot after the step, and a later reservation in the same step must not run
      * retention over a save target (a second request reserving a snapshot a first session holds
      * below its tip). RAD_E_FULL when nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                             int32_t* slot_out);
+    /* The same for the end of the session's reply (--reply-snapshot), without costing the prompt
+     * its own snapshot, which a retry or a client that rewrites the reply resumes from. */
+    int  reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                                  int32_t* slot_out);
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
@@ -590,9 +596,9 @@ public:
     void abort_checkpoint(const BlockHash& prefix);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
-    /* Apply the retention policy to one session now, keeping also what a lookup resumed from
-     * since the session's tip was written. Returns how many snapshots were released. A session
-     * left with none is erased from the index. */
+    /* Apply the retention policy to one session now, keeping also any snapshot a lookup resumed
+     * from since the session's deepest committed tip was written. Returns how many snapshots were
+     * released. A session left with none is erased from the index. */
     int64_t retain(uint64_t session);
 
     /* Sessions in the checkpoint index. Invariant: since a session is a request id, this tracks
@@ -646,10 +652,10 @@ private:
         int64_t   pos = 0;
         BlockHash prefix;
         int32_t   slot = -1;
-        /* `clock_` values: the last use (reservation or hand-out, the eviction order), the
-         * reservation, and the last hand-out (0 if none). */
+        /* `clock_` values: the last use (reservation, hand-out, or a chain-wide stamp: the
+         * eviction order), the reservation, and the last hand-out (0 if none). */
         uint64_t  used = 0, made = 0, resumed = 0;
-        uint64_t  used_ns = 0;          /* reserved, or handed out by a lookup */
+        uint64_t  used_ns = 0;          /* reserved, handed out, or stamped with its chain */
         /* The state has been written into the slot. Reservation happens when the chunk is
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
@@ -690,12 +696,15 @@ private:
                      bool free_slot = true);
     /* Retire any doomed checkpoints whose step pins (handed_ / reserved_) have cleared. */
     void retire_doomed();
-    /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
-     * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
-     * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
-     * a second session beside its conversation, two ladders where retention should keep one.
-     * The admission's lookup and the publish both call it. */
-    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto) const;
+    /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`, and stamp
+     * every valid snapshot on that chain with one recency clock and timestamp so a conversation's
+     * snapshots age with its blocks. A conversation's snapshots belong to its latest turn:
+     * sessions are request ids, so otherwise each earlier turn's deepest snapshot would stay a
+     * protected tip, and a running turn would be a second session beside its conversation, two
+     * ladders where retention should keep one. `session` 0 only stamps. The admission's lookup and
+     * the publish both call it. */
+    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto,
+                   uint64_t clock, uint64_t now_ns) const;
     /* Take one key out of a session's index entry, and the entry when it empties. */
     void unindex_ckpt(uint64_t session, const BlockHash& key);
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a

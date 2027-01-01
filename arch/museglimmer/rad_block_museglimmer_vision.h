@@ -515,9 +515,13 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
     b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
     b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
+    /* The position and video-coordinate planes have a fixed row count and a column count that
+     * scales with the step: keep their declared width at the real pass's maximum so a sizing
+     * declare changes only extent 0 (the arena level rule). */
+    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, ctx->max_enc_patches });
     b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32,
+                                     { 4, ctx->max_enc_patches / mm }) : 0;
     b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
     b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
     b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });

@@ -1,5 +1,6 @@
 #include "text/chat.h"
 #include "text/tokenizer.h"
+#include "rad_internal.h"
 
 /* Lifted headers: only this file, chatfmt.cpp and chatparse.cpp include them (see chat.h). */
 #include "llama/common/chat.h"
@@ -11,17 +12,70 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <initializer_list>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace rad {
 
 using ojson = Json;
+
+/* When each conversation started. A template that writes the date (strftime_now) puts it at the head
+ * of the prompt, so on a new day every running conversation would miss the prefix cache and be
+ * prefilled again in full. A conversation keeps the date of its first turn instead. It is known by
+ * its messages up to the first user message, and a turn is a later one when a reply follows that
+ * message. A first turn always gets the current date, so a request repeated every day does too. */
+class ChatStarts {
+public:
+    int64_t time_of(const ojson& messages, int64_t now) {
+        uint64_t head = kFnv1a64Basis;
+        bool asked = false, replied = false;
+        if (!messages.is_array()) return now;
+        for (const ojson& m : messages) {
+            const std::string role = m.is_object() ? m.value("role", "") : "";
+            if (asked && role == "assistant") {
+                replied = true;
+                break;
+            }
+            if (!asked) head = fnv1a64(m.dump(), head);
+            asked = asked || role == "user";
+        }
+        if (!asked) return now;
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = starts_.find(head);
+        if (it != starts_.end() && replied && now - it->second.used <= kKeepSeconds) {
+            it->second.used = now;
+            return it->second.at;
+        }
+        if (it == starts_.end() && starts_.size() >= kMax)
+            starts_.erase(std::min_element(starts_.begin(), starts_.end(),
+                                           [](const auto& a, const auto& b) {
+                                               return a.second.used < b.second.used;
+                                           }));
+        starts_[head] = { now, now };
+        return now;
+    }
+
+private:
+    struct Start { int64_t at, used; };
+    static constexpr int64_t kKeepSeconds = 24 * 3600;
+    static constexpr size_t  kMax = 4096;
+    std::mutex mu_;
+    std::unordered_map<uint64_t, Start> starts_;
+};
 
 struct ChatTemplate::Impl {
     common_chat_templates_ptr tmpls;
     ChatCaps                  caps;
     std::string               src;
     bool                      add_bos = false, add_eos = false;
+    bool                      names_results = false;   /* finds_result_names() */
+    bool                      dated = false;   /* the template writes the current date or time */
+    ChatStarts                starts;
 };
 
 /* The template's own words: the lifted autoparser wraps whatever the render threw in a sentence
@@ -32,6 +86,79 @@ static std::string template_words(const char* what) {
     std::string w = what ? what : "";
     if (w.compare(0, sizeof kWrap - 1, kWrap) == 0) w.erase(0, sizeof kWrap - 1);
     return w;
+}
+
+/* Give each tool result the name of the call it answers, where the client sent only the call's
+ * id. A result is left alone when no earlier call has its id, when more than one call has it (some
+ * clients count from zero every turn), or when its call is not on an assistant's message. What a
+ * template prints then is its own business: Muse Glimmer's takes the last such call's name,
+ * Inkling's joins the names of them all. */
+static void name_tool_results(std::vector<common_chat_msg>* msgs) {
+    std::unordered_map<std::string, const std::string*> name_of;   /* null: leave it */
+    for (const common_chat_msg& m : *msgs)
+        for (const common_chat_tool_call& tc : m.tool_calls) {
+            if (tc.id.empty()) continue;
+            const auto [it, fresh] =
+                name_of.emplace(tc.id, m.role == "assistant" ? &tc.name : nullptr);
+            if (!fresh) it->second = nullptr;
+        }
+    if (name_of.empty()) return;
+    std::unordered_set<std::string> made;
+    for (common_chat_msg& m : *msgs) {
+        for (const common_chat_tool_call& tc : m.tool_calls) made.insert(tc.id);
+        if (m.role != "tool" || !m.tool_name.empty() || !made.count(m.tool_call_id)) continue;
+        const auto it = name_of.find(m.tool_call_id);
+        if (it != name_of.end() && it->second) m.tool_name = *it->second;
+    }
+}
+
+/* Whether the template prints a tool result's name and, for a result without one, finds the same
+ * name by the call's id. Muse Glimmer's does, by a loop over the whole conversation per result:
+ * its cost grows with the square of the number of calls, to seconds a request at a few hundred
+ * and past the renderer's step budget soon after. For such a template name_tool_results() changes
+ * the cost and not one byte of the prompt. Probed: without names, with the right ones, and with
+ * wrong ones, which a template that never reads the name ignores. */
+static bool finds_result_names(const common_chat_templates* tmpls, const std::string& src) {
+    if (src.find("tool_call_id") == std::string::npos) return false;
+    auto say = [](const char* role, const char* text) {
+        common_chat_msg m;
+        m.role = role;
+        m.content = text;
+        return m;
+    };
+    auto call = [&](std::initializer_list<std::pair<const char*, const char*>> calls) {
+        common_chat_msg m = say("assistant", "");
+        for (const auto& [id, name] : calls) {
+            common_chat_tool_call tc;
+            tc.id = id;
+            tc.name = name;
+            tc.arguments = "{}";
+            m.tool_calls.push_back(std::move(tc));
+        }
+        return m;
+    };
+    auto result = [&](const char* id, const char* text) {
+        common_chat_msg m = say("tool", text);
+        m.tool_call_id = id;
+        return m;
+    };
+    common_chat_templates_inputs in;
+    in.messages = { say("user", "q"),
+                    call({ { "probe0001", "first_tool" }, { "probe0002", "second_tool" } }),
+                    result("probe0001", "r1"), result("probe0002", "r2"),
+                    call({ { "probe0003", "third_tool" } }), result("probe0003", "r3"),
+                    say("assistant", "a"), say("user", "q2") };
+    try {
+        const common_chat_params bare = common_chat_templates_apply(tmpls, in);
+        name_tool_results(&in.messages);
+        const common_chat_params named = common_chat_templates_apply(tmpls, in);
+        if (bare.prompt != named.prompt || bare.input_spans != named.input_spans) return false;
+        for (common_chat_msg& m : in.messages)
+            if (m.role == "tool") m.tool_name = "another_tool";
+        return common_chat_templates_apply(tmpls, in).prompt != bare.prompt;
+    } catch (const std::exception&) {
+        return false;   /* it refuses one of the three: leave its input as the client sent it */
+    }
 }
 
 ChatTemplate::ChatTemplate() : impl_(std::make_unique<Impl>()) {}
@@ -85,6 +212,7 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
     impl_->src = src;
     impl_->add_bos = add_bos;
     impl_->add_eos = add_eos;
+    impl_->dated   = src.find("strftime_now") != std::string::npos;
 
     const std::map<std::string, bool> m = common_chat_templates_get_caps(impl_->tmpls.get());
     auto get = [&](const char* k, bool dflt) {
@@ -119,10 +247,13 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
         impl_->tmpls.reset();
         return RAD_E_FORMAT;
     }
-    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d",
+    impl_->names_results =
+        impl_->caps.tool_calls && finds_result_names(impl_->tmpls.get(), impl_->src);
+    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d "
+             "names_results=%d",
              src.size(), fallback ? " [ChatML fallback]" : "",
              (int)impl_->caps.tools, (int)impl_->caps.tool_calls,
-             (int)impl_->caps.system_role, (int)thinking);
+             (int)impl_->caps.system_role, (int)thinking, (int)impl_->names_results);
     return RAD_OK;
 }
 
@@ -592,6 +723,7 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     common_chat_templates_inputs in;
     auto parse_messages = [&](const ojson& input) {
         auto parsed = common_chat_msgs_parse_oaicompat(input);
+        if (impl_->names_results) name_tool_results(&parsed);
         // The DeepSeek template reserves IMG for structured image blocks.
         // Preserve quoted diagnostics in history without creating media slots.
         static const std::string marker = "<｜deepseek_image｜>";
@@ -655,6 +787,10 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         : opt.continue_final == "content"   ? COMMON_CHAT_CONTINUATION_CONTENT
         : opt.continue_final == "reasoning_content" ? COMMON_CHAT_CONTINUATION_REASONING
                                             : COMMON_CHAT_CONTINUATION_AUTO;
+    using std::chrono::system_clock;
+    int64_t now = opt.now ? opt.now : (int64_t)system_clock::to_time_t(system_clock::now());
+    if (impl_->dated && !opt.quiet) now = impl_->starts.time_of(messages, now);
+    in.now = system_clock::from_time_t((time_t)now);
 
     common_chat_params p;
     try {

@@ -179,17 +179,21 @@ __device__ __forceinline__ void store_head(float (&x)[HD / 32], int lane, int ha
 
 // ---- the attention side --------------------------------------------------------------------
 //
-// A query row's or an output row's 256 values in the attention kernels' fragment map: lane (c, h)
-// (h = lane >> 4) holds dims 16 t + 8 h + e of its row for t = 0..15, e = 0..7, as v[8 t + e]. The
-// index's bits 0-2 are e, bit 3 is h (the lane sixteen away), bits 4-7 are t, so the transform is
-// in-lane butterflies over e and t and one exchange with lane ^ 16. Stages by ascending stride.
-// Unnormalised; the caller folds 1 / 16.
-__device__ __forceinline__ void wht256_frag(float (&v)[128], int lane) {
+// A query row's or an output row's HD values in the attention kernels' fragment map: lane (c, h)
+// (h = lane >> 4) holds dims 16 t + 8 h + e of its row for t = 0..HD/16-1, e = 0..7, as
+// v[8 t + e]. The index's bits 0-2 are e, bit 3 is h (the lane sixteen away), the rest are t, so
+// the transform is in-lane butterflies over e and t and one exchange with lane ^ 16. Stages by
+// ascending stride. Unnormalised; the caller folds 1 / sqrt(HD).
+template <int HD>
+__device__ __forceinline__ void wht_frag(float (&v)[HD / 2], int lane) {
+    static_assert(HD == 64 || HD == 128 || HD == 256,
+                  "the rotated cache's transforms are 64, 128 or 256 wide");
+    constexpr int NT = HD / 16;
     // strides 1, 2, 4: over e
 #pragma unroll
     for (int st = 1; st < 8; st <<= 1)
 #pragma unroll
-        for (int t = 0; t < 16; ++t)
+        for (int t = 0; t < NT; ++t)
 #pragma unroll
             for (int e = 0; e < 8; ++e)
                 if ((e & st) == 0) {
@@ -201,16 +205,16 @@ __device__ __forceinline__ void wht256_frag(float (&v)[128], int lane) {
     {
         const uint32_t sm = (lane & 16) ? 0x80000000u : 0u;
 #pragma unroll
-        for (int i = 0; i < 128; ++i) {
+        for (int i = 0; i < HD / 2; ++i) {
             const float o = r4d_xor_lane<16>(v[i]);
             v[i] = __uint_as_float(__float_as_uint(v[i]) ^ sm) + o;
         }
     }
-    // strides 16 .. 128: over t
+    // strides 16 .. HD/2: over t
 #pragma unroll
-    for (int st = 1; st < 16; st <<= 1)
+    for (int st = 1; st < NT; st <<= 1)
 #pragma unroll
-        for (int t = 0; t < 16; ++t)
+        for (int t = 0; t < NT; ++t)
             if ((t & st) == 0)
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -219,38 +223,44 @@ __device__ __forceinline__ void wht256_frag(float (&v)[128], int lane) {
                     v[8 * (t + st) + e] = a - b;
                 }
 }
-// The sign bits of the lane's 128 dims in that map: bit 8 t + e is dim 16 t + 8 h + e.
+// The sign bits of the lane's HD dims in that map: bit 8 t + e is dim 16 t + 8 h + e.
 __device__ __forceinline__ bool frag_flip(int t, int e, int h) {
     const int d = 16 * t + 8 * h + e;
     return (kSigns[d >> 5] >> (d & 31)) & 1u;
 }
-// y = R x for a 256-wide row in the fragment map (the query's rotation).
-__device__ __forceinline__ void rot256_frag(float (&v)[128], int lane) {
+// y = R x for an HD-wide row in the fragment map (the query's rotation).
+template <int HD>
+__device__ __forceinline__ void rot_frag(float (&v)[HD / 2], int lane) {
+    constexpr int NT = HD / 16;
     const int h = (lane >> 4) & 1;
+    const float nrm = HD == 256 ? 0.0625f : 1.0f / sqrtf((float)HD);
 #pragma unroll
-    for (int t = 0; t < 16; ++t)
+    for (int t = 0; t < NT; ++t)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
             if (frag_flip(t, e, h)) v[8 * t + e] = -v[8 * t + e];
-    wht256_frag(v, lane);
+    wht_frag<HD>(v, lane);
 #pragma unroll
-    for (int i = 0; i < 128; ++i) v[i] = v[i] * 0.0625f;
+    for (int i = 0; i < HD / 2; ++i) v[i] = v[i] * nrm;
 }
 // The query's rotation straight into f16 fragments, for the attention kernels' query load: the row
-// at `qp` (bf16, 256 dims), lane (c, h) taking dims 16 t + 8 h + e. Stages 1-8 (over e and the lane
-// pair) run in f32 a fragment at a time, then the row is scaled by `mul` / 16 and packed to f16,
-// and stages 16-128 (over t) run on the packed pairs: 64 VGPRs live instead of 128, which kept the
-// prefill kernel from spilling. The f16 sums add four roundings of 2^-11 relative to the f16 query
-// the kernel used anyway, far below the 4-bit key's error. w[t] holds fragment t's dims (2k, 2k+1)
-// in dword k, D::mk's order.
-__device__ __forceinline__ void rot256_frag_pk(const uint16_t* qp, int lane, float mul,
-                                               uint32_t (&w)[16][4]) {
+// at `qp` (bf16, HD dims), lane (c, h) taking dims 16 t + 8 h + e. Stages 1-8 (over e and the lane
+// pair) run in f32 a fragment at a time, then the row is scaled by `mul` / sqrt(HD) and packed to
+// f16, and stages 16 .. HD/2 (over t) run on the packed pairs: 64 VGPRs live instead of 128, which
+// kept the prefill kernel from spilling. The f16 sums add four roundings of 2^-11 relative to the
+// f16 query the kernel used anyway, far below the 4-bit key's error. w[t] holds fragment t's dims
+// (2k, 2k+1) in dword k, D::mk's order.
+template <int HD>
+__device__ __forceinline__ void rot_frag_pk(const uint16_t* qp, int lane, float mul,
+                                            uint32_t (&w)[HD / 16][4]) {
+    constexpr int NT = HD / 16;
     typedef _Float16 h2 __attribute__((ext_vector_type(2)));
     const int h = (lane >> 4) & 1;
     const uint32_t sm = h ? 0x80000000u : 0u;
-    const float s = mul * 0.0625f;
+    const float nrm = HD == 256 ? 0.0625f : 1.0f / sqrtf((float)HD);
+    const float s = mul * nrm;
 #pragma unroll
-    for (int t = 0; t < 16; ++t) {
+    for (int t = 0; t < NT; ++t) {
         const uint2 l0 = *(const uint2*)(qp + 16 * t + 8 * h);
         const uint2 h0 = *(const uint2*)(qp + 16 * t + 8 * h + 4);
         const uint32_t ww[4] = { l0.x, l0.y, h0.x, h0.y };
@@ -284,9 +294,9 @@ __device__ __forceinline__ void rot256_frag_pk(const uint16_t* qp, int lane, flo
         }
     }
 #pragma unroll
-    for (int st = 1; st < 16; st <<= 1)
+    for (int st = 1; st < NT; st <<= 1)
 #pragma unroll
-        for (int t = 0; t < 16; ++t)
+        for (int t = 0; t < NT; ++t)
             if ((t & st) == 0)
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -295,15 +305,18 @@ __device__ __forceinline__ void rot256_frag_pk(const uint16_t* qp, int lane, flo
                     w[t + st][k] = __builtin_bit_cast(uint32_t, a - b);
                 }
 }
-// x = R^T y for a 256-wide row in the fragment map (the output's un-rotation).
-__device__ __forceinline__ void unrot256_frag(float (&v)[128], int lane) {
+// x = R^T y for an HD-wide row in the fragment map (the output's un-rotation).
+template <int HD>
+__device__ __forceinline__ void unrot_frag(float (&v)[HD / 2], int lane) {
+    constexpr int NT = HD / 16;
     const int h = (lane >> 4) & 1;
-    wht256_frag(v, lane);
+    const float nrm = HD == 256 ? 0.0625f : 1.0f / sqrtf((float)HD);
+    wht_frag<HD>(v, lane);
 #pragma unroll
-    for (int t = 0; t < 16; ++t)
+    for (int t = 0; t < NT; ++t)
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            v[8 * t + e] = v[8 * t + e] * 0.0625f;
+            v[8 * t + e] = v[8 * t + e] * nrm;
             if (frag_flip(t, e, h)) v[8 * t + e] = -v[8 * t + e];
         }
 }

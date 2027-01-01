@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <map>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1405,6 +1406,24 @@ TEST(memory_keep_sweep_buffers) {
         CHECK(has(log, "memory:"));
     }
     CHECK(refused("scheduler:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n"));
+}
+
+TEST(heat_decay_parses_from_model_yaml_and_rejects_out_of_range) {
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+        CHECK(std::fabs(fc.models[0].cfg.heat_decay - 0.985f) < 1e-6f);
+        CHECK(!fc.models[0].cfg.given.count("--heat-decay"));
+    }
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad, heat-decay: 0.90}\n", &fc), RAD_OK);
+        CHECK(std::fabs(fc.models[0].cfg.heat_decay - 0.90f) < 1e-6f);
+        CHECK_EQ(fc.models[0].cfg.given.at("--heat-decay"), "models.a.heat-decay");
+    }
+    CHECK(refused("models:\n  a: {model: /m/a.rad, heat-decay: -0.1}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, heat-decay: 1.5}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, heat-decay: fast}\n"));
 }
 
 RAD_TEST_MAIN()

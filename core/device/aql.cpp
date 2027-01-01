@@ -251,6 +251,7 @@ struct Dev {
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         cp_queues = 0;          /* hardware compute HQDs (KFD topology `num_cp_queues`) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -353,6 +354,24 @@ int vram_host_writable(uint32_t gpu_id) {
         std::fclose(f);
     }
     return banks == 0 ? -1 : priv ? 0 : 1;
+}
+
+/* Hardware compute queue slots (HQDs) on card `gpu_id` from KFD topology (`num_cp_queues`), or 0
+ * when unreadable. Opening more compute queues than this forces MES to time-slice them. */
+int topo_cp_queues(uint32_t gpu_id) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int queues = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, "num_cp_queues")) { queues = (int)v; break; }
+    std::fclose(f);
+    return queues > 0 ? queues : 0;
 }
 
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
@@ -466,6 +485,7 @@ bool init_devices() {
             return false;
         }
         Dev& dev = g.dev[(size_t)i];
+        dev.cp_queues = dev.kfd_id ? topo_cp_queues(dev.kfd_id) : 0;
         if (host_pid && dev.kfd_id) {
             char path[128];
             std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
@@ -717,6 +737,12 @@ struct Stream {
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
+    /* Creation parity on the card (0 or 1): MES assigns consecutive compute queues across CP pipes
+     * in order, and hsa_amd_queue_set_priority does not migrate an existing queue between pipes.
+     * Matching high_priority != 0 (lane 1) to parity 1 and normal streams (lane 0) to parity 0
+     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. The expert
+     * prefetch's stream takes the parity the stream it works beside does not have. */
+    uint8_t         pipe_hint = 0;
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
@@ -798,6 +824,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
 std::vector<Stream*>      g_spare[kMaxDevices];
+std::atomic<uint32_t>     g_queue_seq[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -2205,7 +2232,8 @@ void stream_close(Stream* s) {
     delete s;
 }
 
-int a_stream_create(RadStream* out, int high_priority) {
+/* `want_pipe`: the parity (Stream::pipe_hint) of the kept queue the stream takes, if there is one. */
+int stream_create_on(RadStream* out, int high_priority, uint8_t want_pipe) {
     if (!out) return RAD_E_INVAL;
     int ord = 0;
     if (hipGetDevice(&ord) != hipSuccess || ord < 0 || ord >= (int)G().dev.size()) {
@@ -2218,7 +2246,14 @@ int a_stream_create(RadStream* out, int high_priority) {
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
-            if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
+            if (!v.empty()) {
+                size_t pick = 0;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i]->pipe_hint == want_pipe) { pick = i; break; }
+                }
+                r = v[pick];
+                v.erase(v.begin() + (long)pick);
+            }
         }
         if (r) {
             while (r->drain_refs.load(std::memory_order_acquire) > 0)
@@ -2317,6 +2352,8 @@ int a_stream_create(RadStream* out, int high_priority) {
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
         return RAD_E_DEVICE;
     }
+    if (ord < kMaxDevices)
+        s->pipe_hint = (uint8_t)(g_queue_seq[ord].fetch_add(1, std::memory_order_relaxed) & 1u);
     s->mask = s->q->size - 1;
     /* The queue may arrive with packets in it: a tool that intercepts queue creation can submit
      * its own first (rocprofv3 counter collection and thread trace put a PM4 packet at index 0).
@@ -2392,6 +2429,10 @@ int a_stream_create(RadStream* out, int high_priority) {
     return RAD_OK;
 }
 
+int a_stream_create(RadStream* out, int high_priority) {
+    return stream_create_on(out, high_priority, high_priority ? 1u : 0u);
+}
+
 void a_stream_destroy(RadStream rs) {
     Stream* s = ours(rs);
     if (!s) return;
@@ -2437,6 +2478,11 @@ void a_stream_counts(int ord, int* open, int* idle) {
     if (idle) *idle = k;
 }
 
+int a_cp_queues(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return 0;
+    return G().dev[(size_t)ord].cp_queues;
+}
+
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
  * about 41 MiB of the card (its context save area, mostly), and the kept ones are what a model
  * that needs nearly all of a card is short of.
@@ -2467,11 +2513,17 @@ int a_stream_trim(int ord, int keep) {
         }
         left = g_spare[ord].size();
         auto& v = g_spare[ord];
+        size_t parity_cnt[2] = { 0, 0 };
+        for (const Stream* s : v) ++parity_cnt[s->pipe_hint & 1u];
+        const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
         for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
             Stream* cand = v[i - 1];
             if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->pipe_hint & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
             go.push_back(cand);
             v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
             --left;
         }
     }
@@ -3523,6 +3575,8 @@ constexpr uint32_t kSdmaFence    = 5;
 constexpr uint32_t kSdmaPoll     = 8;            /* POLL_REGMEM */
 constexpr uint64_t kSdmaMaxCopy  = 0x3fffe0;     /* the largest count a linear copy carries */
 constexpr uint64_t kDmaRingBytes = (uint64_t)1 << 20;
+/* A list longer than this is handed to the engine in parts of about this size (dma_copies). */
+constexpr uint64_t kDmaPartBytes = kDmaRingBytes / 4;
 constexpr size_t   kDoorbellPage = 8192;         /* 1024 64-bit doorbells a process */
 /* The link gate is a signal that only counts down: each hold and each release is a barrier packet
  * on the holding stream whose completion decrements it, so the value is odd exactly while held,
@@ -4002,8 +4056,12 @@ bool dma_list_finished(const DmaQueue* q, uint32_t k) {
 
 int a_xp_supported(int device) { return xp_queue(device) != nullptr; }
 
-int a_xp_stream_create(RadStream* out) {
-    const int rc = a_stream_create(out, 0);
+/* Never on `beside`'s pipe if a queue of the other one is kept: with a second busy queue on its pipe
+ * the compute stream starts every ordered dispatch about 10 us later. */
+int a_xp_stream_create(RadStream* out, RadStream beside) {
+    const Stream* b = ours(beside);
+    if (!b) return RAD_E_INVAL;
+    const int rc = stream_create_on(out, 0, (uint8_t)(b->pipe_hint ^ 1u));
     if (rc < 0) return rc;
     ours(*out)->agent_only = true;
     return RAD_OK;
@@ -4292,11 +4350,31 @@ int dma_fence(DmaQueue* dq, uint64_t a, uint32_t v) {
     return dma_put(dq, fence, 4);
 }
 
+/* Ends a list by naming it: the engine writes the number when everything before it is done, which
+ * the room check trusts over the read pointer (see dma_read). Called under dq->mu. */
+int dma_name(DmaQueue* dq) {
+    if (!dq->fin) return RAD_OK;
+    const uint32_t k = dq->lists + 1;
+    const int rc = dma_fence(dq, (uint64_t)(uintptr_t)dq->fin, k);
+    if (rc == RAD_OK) {
+        dq->ends[k % kDmaEnds] = dq->w;
+        dq->lists = k;
+    }
+    return rc;
+}
+
 /* The copies of a list. A yielding list checks the gate before its first copy and after every
  * piece (copies are cut to piece size), so a hold starting mid-list shares the link for one piece
  * at most. Skipped on a card whose link was never held (no collective, e.g. one card alone), where
- * the checks would cost 5% of a link-bound prefill. Called under dq->mu. */
-int dma_copies(DmaQueue* dq, const std::vector<DmaCopy>& dma, unsigned flags) {
+ * the checks would cost 5% of a link-bound prefill. Called under dq->mu.
+ *
+ * The engine reads nothing before the kick, so a list whose packets outgrow the ring would wait for
+ * room that only the engine reading that same list can make: every queue idle, for good. A mover
+ * without the prefetch queue sends a whole refill as one list, and in 1 MiB pieces with a check each
+ * about 5,000 experts of 3.2 MiB fill the ring. So a long list goes over in named parts as it is
+ * written. `undo` is where the caller rolls `w` back to when the ring refuses the rest; a part
+ * handed over cannot be taken back, so it moves on with each. */
+int dma_copies(DmaQueue* dq, const std::vector<DmaCopy>& dma, unsigned flags, uint64_t* undo) {
     const bool yield = (flags & RAD_COPY_YIELD) != 0 &&
                        dq->ever_held.load(std::memory_order_acquire);
     const uint64_t piece = yield ? std::min(kYieldBytes, kSdmaMaxCopy) : kSdmaMaxCopy;
@@ -4311,6 +4389,12 @@ int dma_copies(DmaQueue* dq, const std::vector<DmaCopy>& dma, unsigned flags) {
         for (uint64_t o = 0; rc == RAD_OK && o < bytes; o += piece) {
             const uint64_t len = std::min(piece, bytes - o);
             const uint64_t sa = dma[i].src + o, da = dma[i].dst + o;
+            if (dq->w - *undo >= kDmaPartBytes) {
+                rc = dma_name(dq);
+                if (rc != RAD_OK) break;
+                dma_kick(dq);
+                *undo = dq->w;
+            }
             if (yield && since >= piece) {
                 rc = dma_put(dq, gate, 6);
                 since = 0;
@@ -4322,19 +4406,6 @@ int dma_copies(DmaQueue* dq, const std::vector<DmaCopy>& dma, unsigned flags) {
             rc = dma_put(dq, cp, 7);
             since += len;
         }
-    }
-    return rc;
-}
-
-/* Ends a list by naming it: the engine writes the number when everything before it is done, which
- * the room check trusts over the read pointer (see dma_read). Called under dq->mu. */
-int dma_name(DmaQueue* dq) {
-    if (!dq->fin) return RAD_OK;
-    const uint32_t k = dq->lists + 1;
-    const int rc = dma_fence(dq, (uint64_t)(uintptr_t)dq->fin, k);
-    if (rc == RAD_OK) {
-        dq->ends[k % kDmaEnds] = dq->w;
-        dq->lists = k;
     }
     return rc;
 }
@@ -4402,9 +4473,9 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                 closed = true;
                 rc = RAD_E_UNSUPPORTED;
             } else {
-                const uint64_t saved_w = dq->w;
+                uint64_t undo = dq->w;
                 rc = dma_poll(dq, in);
-                if (rc == RAD_OK) rc = dma_copies(dq, dma, flags);
+                if (rc == RAD_OK) rc = dma_copies(dq, dma, flags, &undo);
                 /* The low half of `out`'s value; the high half is already zero. */
                 if (rc == RAD_OK) rc = dma_fence(dq, sig_value_addr(out), 0u);
                 if (rc == RAD_OK) rc = dma_name(dq);
@@ -4412,7 +4483,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                     dma_kick(dq);
                 } else {
                     /* Roll back the write pointer so a truncated packet list is never kicked. */
-                    dq->w = saved_w;
+                    dq->w = undo;
                 }
             }
         }
@@ -4535,7 +4606,8 @@ int a_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const Rad
         if (!dq->ok.load(std::memory_order_acquire) || !dq->fin || !dq->rb || !dq->rptr) {
             rc = RAD_E_UNSUPPORTED;
         } else {
-            const uint64_t saved_w = dq->w;
+            const uint64_t first_w = dq->w;
+            uint64_t undo = first_w;
             /* A polled signal stays out of the pool until the engine is past the poll (a_xp_list). The
              * mark is set while the event's lock keeps a re-record from retiring the signal, so before
              * the list is complete; the marks it replaced are kept to put back if the ring refuses the
@@ -4558,13 +4630,15 @@ int a_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const Rad
                 std::lock_guard<std::mutex> el(e->mu);   /* a re-record cannot retire it before the mark */
                 if (e->cur) rc = poll(e->cur);
             }
-            if (rc == RAD_OK) rc = dma_copies(dq, dma, flags);
+            if (rc == RAD_OK) rc = dma_copies(dq, dma, flags, &undo);
             for (size_t i = 0; rc == RAD_OK && i < fin.size(); ++i) rc = dma_fence(dq, sig_value_addr(fin[i]), 0u);
             if (rc == RAD_OK) rc = dma_name(dq);
             if (rc == RAD_OK) {
                 dma_kick(dq);
             } else {
-                dq->w = saved_w;   /* a truncated list is never kicked */
+                dq->w = undo;   /* a truncated list is never kicked */
+                /* The polls are in the first part: once that is handed over the marks stand. */
+                if (undo != first_w) marked.clear();
                 const int i = mark_slot(dq);
                 for (auto m = marked.rbegin(); m != marked.rend(); ++m) {
                     m->g->poll_list[i].store(m->list, std::memory_order_relaxed);
@@ -5782,6 +5856,16 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
     return true;
 }
 
+/* The end of a pinned range's huge-page advice, once its pages are in and locked. The advice leaves the
+ * range to khugepaged, which wakes every scan_sleep_millisecs (10 s) and gathers a 2 MiB stretch that got
+ * 4 KiB pages into one huge page. The pages are mirrored, not pinned (lock_against_swap), so each such move
+ * makes the driver evict and restore every queue of the process: every card stops for 0.1 s and more. The
+ * huge pages already there stay. RADIANCE_PIN_KHUGEPAGED=1 leaves the advice on. */
+static void keep_from_khugepaged(void* p, int64_t len) {
+    static const bool leave = [] { const char* e = std::getenv("RADIANCE_PIN_KHUGEPAGED"); return e && *e == '1'; }();
+    if (!leave) (void)::madvise(p, (size_t)len, MADV_NOHUGEPAGE);
+}
+
 void* pin_pieces(int64_t bytes) {
     std::vector<hsa_agent_t> cards;
     for (const Dev& d : G().dev) cards.push_back(d.agent);
@@ -5817,6 +5901,7 @@ void* pin_pieces(int64_t bytes) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
+    keep_from_khugepaged(p, len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
@@ -6140,6 +6225,12 @@ int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigne
     return RAD_OK;
 }
 
+int queue_parity(void* stream) {
+    const Stream* s = ours(stream);
+
+    return s ? s->pipe_hint : -1;
+}
+
 int chain_marks(void* stream, unsigned* seen, unsigned n) {
     if (!ours(stream) || !seen) return RAD_E_INVAL;
     for (unsigned i = 0; i < n; ++i)
@@ -6185,6 +6276,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.props = a_props;
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
+        g_aql.cp_queues = a_cp_queues;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
         g_aql.process_vram = a_process_vram;
@@ -6516,6 +6608,7 @@ bool ride_reusable(void*) { return false; }
 int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
+int queue_parity(void*) { return -1; }
 int chains(void*) { return 0; }
 bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }

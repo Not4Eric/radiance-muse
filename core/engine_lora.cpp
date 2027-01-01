@@ -61,8 +61,8 @@ int read_targets(const std::string& dir, std::set<std::string>* out, std::string
     for (const auto& m : *it) {
         if (!m.is_string()) { *err = path + ": a target_modules entry is not a string"; return RAD_E_INVAL; }
         std::string s = m.get<std::string>();
-        const size_t dot = s.rfind('.');
-        if (dot != std::string::npos) s = s.substr(dot + 1);
+        while (!s.empty() && s.front() == '.') s.erase(s.begin());
+        while (!s.empty() && s.back() == '.') s.pop_back();
         if (!s.empty()) out->insert(s);
     }
     return RAD_OK;
@@ -146,13 +146,25 @@ int Engine::lora_start() {
     /* Every target is a module some rank carries adapters on. A leaf the model lacks, or holds
      * only outside the trunk (embedding, lm_head, a tower, the drafter), would target nothing. */
     if (!lora_targets_.count("*")) {
-        std::set<std::string> carried;
+        std::set<std::string> carried_leaves, carried_mods;
         for (const auto& r : ranks_)
             for (const lora::Site& site : r->lora_sites)
                 for (const lora::SiteSource& src : site.sources)
-                    if (src.targeted) carried.insert(src.module.substr(src.module.rfind('.') + 1));
+                    if (src.targeted) {
+                        carried_leaves.insert(src.module.substr(src.module.rfind('.') + 1));
+                        carried_mods.insert(src.module);
+                    }
+        auto hit = [&](const std::string& x) {
+            if (carried_leaves.count(x) || carried_mods.count(x)) return true;
+            if (x.find('.') == std::string::npos) return false;
+            for (const std::string& m : carried_mods)
+                if (m.size() > x.size() && m[m.size() - x.size() - 1] == '.' &&
+                    m.compare(m.size() - x.size(), x.size(), x) == 0)
+                    return true;
+            return false;
+        };
         for (const std::string& x : lora_targets_)
-            if (!carried.count(x)) {
+            if (!hit(x)) {
                 RAD_ERR("lora: the target module '%s' is no trunk linear of this model, so no "
                         "adapter could land on it; leave it out of --lora-target-modules (or of "
                         "the adapters' target_modules)", x.c_str());

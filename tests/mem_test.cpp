@@ -3728,6 +3728,109 @@ TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
     CHECK_EQ(held.back(), 576ll);
 }
 
+/* --reply-snapshot. A conversation in a store with no slot to spare, the prompt's own snapshot in
+ * the same interval as a checkpoint below it: on a ladder placed from the reply's snapshot the
+ * prompt's own would be the one to go. The next turn resumes at the reply's end, a turn that drops
+ * or rewrites the reply at the prompt's, and so again once the next turn has taken both over. */
+TEST(a_replys_snapshot_never_costs_the_prompt_its_own) {
+    for (const bool crowd : { false, true }) {        /* other sessions fill the store as well */
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
+        const auto a = tok_run(4242, 16 * 14);
+        publish(f, 1, a, 16 * 14);
+        const std::vector<BlockHash> hs = chain_of(a);
+        const int64_t prompt = 144, end = 208;
+        for (const int64_t p : { (int64_t)64, (int64_t)128, prompt }) ckpt_at(f, 1, hs, p);
+        if (crowd) {
+            BlockHash h = hs[7];
+            h.lo ^= 0x55ull;
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint(7, 128, h, &s));
+            f.pc.commit_checkpoint(h);
+        }
+        f.pc.begin_step();
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_reply_checkpoint(1, end, hs[end / 16 - 1], &s));
+        f.pc.commit_checkpoint(hs[end / 16 - 1]);
+        for (int i = 0; i < 2; ++i) {
+            const auto held = f.pc.checkpoints(1);
+            CHECK(std::find(held.begin(), held.end(), prompt) != held.end());
+            CHECK_EQ(held.back(), end);
+            (void)f.pc.retain(1);
+        }
+        auto turn = [&](int keep) {       /* the first `keep` tokens, then others */
+            std::vector<int32_t> t(a.begin(), a.begin() + keep);
+            for (int i = 0; i < 40; ++i) t.push_back(700000 + keep + i);
+            return t;
+        };
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(150), {}, nullptr, nullptr, 3).n_linear_tokens, (int32_t)prompt);
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(215), {}, nullptr, nullptr, 4).n_linear_tokens, (int32_t)end);
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(150), {}, nullptr, nullptr, 5).n_linear_tokens, (int32_t)prompt);
+        f.kv.free_sequence(1);
+    }
+}
+
+/* What --reply-snapshot rests on, over the real tables: after every commit of a decode with verify
+ * rows, any acceptance, and a step issued ahead or not, the window behind the last block boundary is
+ * held in the trunk's group and in the drafter's, in the pages those positions were written to. The
+ * pool is tight, so what one sequence gives up the other takes. */
+TEST(the_window_behind_a_replys_end_is_held_after_every_commit) {
+    std::vector<KVGroupInfo> g = { null_group() };
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
+    g.push_back(paged_group("draft", RAD_KV_WINDOW, 2, 16, { 1 }, 64));
+    g[2].drafter = true;
+    Config cfg = small_config();
+    cfg.max_seqs = 2;
+    Pools p;
+    CHECK_OK(configure_pools(p, cfg));
+    KVManager kv;
+    kv.set_drafter_window_snapshot(true);
+    CHECK_OK(kv.configure(g, cfg, p.kv()));
+    REQUIRE(kv.drafter_window_snapshot());
+    constexpr int SPEC = 15;
+    struct Row { uint64_t id; int64_t at; bool ahead; std::map<int64_t, int32_t> page[3]; };
+    Row rows[2] = { { 1, 300, false, {} }, { 2, 333, false, {} } };
+    for (Row& r : rows) {
+        CHECK_OK(kv.add_sequence(r.id));
+        CHECK_OK(kv.ensure(r.id, r.at));
+    }
+    uint32_t rnd = 7;
+    int64_t checked = 0, gone = 0;
+    std::vector<int32_t> win;
+    for (int st = 0; st < 600; ++st) {
+        for (Row& r : rows) {
+            rnd = rnd * 1103515245u + 12345u;
+            const int acc = (int)((rnd >> 16) % (SPEC + 1));
+            const bool next = (rnd >> 24) & 1;
+            CHECK_OK(kv.ensure(r.id, r.at + 1 + SPEC, r.at));
+            CHECK_OK(kv.ensure(r.id, r.at + 1 + SPEC + 16, r.at));             /* the drafter's block */
+            if (next) CHECK_OK(kv.ensure(r.id, r.at + 2 * (1 + SPEC) + 16, r.at));
+            /* The pages this step writes its committed rows to. */
+            for (int32_t gi = 1; gi <= 2; ++gi)
+                for (int64_t b = r.at / 16; b <= (r.at + acc) / 16; ++b)
+                    r.page[gi][b] =
+                        kv.block_table(r.id, gi)[(size_t)(b - kv.first_block_pos(r.id, gi) / 16)];
+            r.at += 1 + acc;
+            if (!next) CHECK_OK(kv.rollback(r.id, r.at));
+            const int64_t pos = r.at / 16 * 16;
+            REQUIRE(kv.window_rows(r.id, pos, &win));
+            const int64_t wb = kv.plan(1)->window_blocks, lo = pos / 16 - (wb - 1);
+            REQUIRE_EQ((int64_t)win.size(), 2 * wb);
+            for (int32_t gi = 1; gi <= 2; ++gi)
+                for (int64_t b = lo; b < pos / 16; ++b)
+                    if (const auto it = r.page[gi].find(b); it != r.page[gi].end()) {
+                        CHECK_EQ(win[(size_t)((gi - 1) * wb + b - lo)], it->second);
+                        ++checked;
+                    }
+            gone += !kv.window_rows(r.id, pos - 48, &win);
+        }
+    }
+    CHECK(checked > 5000);
+    CHECK(gone > 500);        /* the test can see a window that has moved on */
+}
+
 /* The store full of tips and one snapshot every turn resumes from: the tips go first, oldest
  * first, since a hand-out is a use and a tip has no other protection. */
 TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
@@ -4378,6 +4481,175 @@ TEST(a_running_turn_does_not_evict_a_waiting_conversations_snapshot) {
             CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
         }
     }
+}
+
+/* #1656: an append-only conversation must keep its whole geometric ladder across turns. Each
+ * turn resumes from the previous checkpoint, appends one interval of history, publishes, and
+ * short-lived traffic adds snapshots that fill the store and drive pressure eviction. Snapshots
+ * that age per-object (only the handed-out one refreshed) are evicted by that traffic one rung at
+ * a time, leaving the reusable prefix at the chain head; chain-wide recency keeps the ladder
+ * intact and evicts the short-lived sessions instead. */
+TEST(an_append_only_conversation_keeps_its_snapshot_ladder_across_turns) {
+    constexpr int64_t I = 64;
+    constexpr int turns = 24;
+    Fixture f;
+    f.cfg.vram_kv_mib = 32;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/8), RAD_OK);
+
+    std::vector<int32_t> hist = tok_run(1, 256);
+    int32_t fresh = 1000000;
+    int64_t last_resumed = 0;
+    for (int t = 1; t <= turns; ++t) {
+        const uint64_t sid = (uint64_t)t;
+        const int64_t n = (int64_t)hist.size();
+        const std::vector<BlockHash> hs = chain_of(hist);
+        f.pc.begin_step();
+        last_resumed = f.pc.lookup(hist, {}, nullptr, nullptr, sid).n_linear_tokens;
+        for (int64_t p = (last_resumed / I + 1) * I; p <= n; p += I) ckpt_at(f, sid, hs, p);
+        publish(f, sid, hist, n);
+        f.kv.free_sequence(sid);
+
+        /* Short-lived traffic: one fresh chain and one snapshot, never used again. */
+        std::vector<int32_t> sh;
+        for (int i = 0; i < I; ++i) sh.push_back(fresh++);
+        publish(f, 1000 + sid, sh, I);
+        ckpt_at(f, 1000 + sid, chain_of(sh), I);
+        f.kv.free_sequence(1000 + sid);
+
+        for (int i = 0; i < I; ++i) hist.push_back(fresh++);
+    }
+    CHECK_EQ(last_resumed, 256 + (turns - 2) * I);        /* full chain, not a lower rung */
+
+    const int64_t final_n = 256 + (turns - 1) * I;
+    std::vector<int64_t> all_positions;
+    for (int64_t p = I; p <= final_n; p += I) all_positions.push_back(p);
+    std::vector<int64_t> expected;
+    GeometricBackoff(I).select(all_positions, &expected);
+    CHECK(f.pc.checkpoints((uint64_t)turns) == expected);
+    REQUIRE(!expected.empty());
+    CHECK_EQ(f.pc.checkpoints((uint64_t)turns).front(), I); /* chain head kept */
+    CHECK_EQ(f.pc.checkpoints((uint64_t)turns).back(), final_n); /* tip kept */
+}
+
+/* #1656, retain guard: a rolling append-only turn resumes from an anchor, then its prefill
+ * reserves the next tip with a later clock before committing it. If that reservation is the
+ * policy's tip, retention drops the resume anchor; when the reservation aborts, the chain is left
+ * on the interval below. The anchor must outlive retention while the new tip is uncommitted. */
+TEST(a_resumed_anchor_survives_retention_behind_an_uncommitted_tip) {
+    constexpr int64_t I = 64;
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/16);
+    const auto history = tok_run(1, 512);
+    publish(f, 1, history, 512);
+    const std::vector<BlockHash> hs = chain_of(history);
+    for (int64_t pos = I; pos <= 448; pos += I) ckpt_at(f, 1, hs, pos);
+    ckpt_at(f, 1, hs, 480);                     /* the off-ladder tail the next turn resumes from */
+
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.lookup(history, {}, nullptr, nullptr, 1).n_linear_tokens, 480);
+
+    /* The prefill's reservation at the new tip: visible to retention's ticker, not committed. */
+    int32_t slot = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(1, 496, hs[496 / 16 - 1], &slot));
+    f.pc.retain(1);
+    const std::vector<int64_t> held = f.pc.checkpoints(1);
+    CHECK(std::find(held.begin(), held.end(), 480) != held.end());
+    f.pc.abort_checkpoint(hs[496 / 16 - 1]);
+
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.lookup(history, {}, nullptr, nullptr, 1).n_linear_tokens, 480);
+}
+
+/* take_over stamps every snapshot on the chain it transfers, so the chain is a single cohort in
+ * the pressure eviction order: under a full store the older unrelated session goes first, not the
+ * transferred chain's older rungs. */
+TEST(take_over_stamps_the_recency_of_every_snapshot_on_the_transferred_chain) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/6);
+    f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto a = tok_run(7000, 384);
+    publish(f, 1, a, 384);
+    f.kv.free_sequence(1);
+    const std::vector<BlockHash> ah = chain_of(a);
+    for (int64_t pos : {64, 128, 192, 256}) ckpt_at(f, 1, ah, pos);
+
+    /* Older chain B's snapshot is newer than A's four: only the chain-wide stamp on A's hit can
+     * make B the oldest snapshot. */
+    const auto b = tok_run(500000, 384);
+    publish(f, 2, b, 384);
+    f.kv.free_sequence(2);
+    const std::vector<BlockHash> bh = chain_of(b);
+    ckpt_at(f, 2, bh, 64);
+
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.lookup(a, {}, nullptr, nullptr, 3).n_linear_tokens, 256);
+    CHECK(f.pc.checkpoints(3) == (std::vector<int64_t>{ 64, 128, 192, 256 }));
+    CHECK(f.pc.checkpoints(1).empty());
+    /* The active chain stays hot for a few turns while B's snapshot ages out. */
+    for (int k = 0; k < 16; ++k) {
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(a, {}, nullptr, nullptr, 3).n_linear_tokens, 256);
+    }
+
+    /* Fill the last slot, then force one eviction with a reservation on a fresh chain. */
+    const auto c = tok_run(900000, 384);
+    publish(f, 4, c, 384);
+    f.kv.free_sequence(4);
+    const std::vector<BlockHash> ch = chain_of(c);
+    ckpt_at(f, 4, ch, 64);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 0ll);
+    ckpt_at(f, 4, ch, 128);
+
+    CHECK(f.pc.checkpoints(2).empty());                    /* B, the idle session, went first */
+    CHECK(f.pc.checkpoints(3) == (std::vector<int64_t>{ 64, 128, 192, 256 }));
+    CHECK(f.pc.checkpoints(4) == (std::vector<int64_t>{ 64, 128 }));
+    CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+    CHECK_EQ(f.pc.stats().ckpt_retired, 0ll);
+}
+
+/* Under slot pressure the snapshots of an idle conversation go before those of an active one:
+ * the active chain's hit and publish refresh every rung, while the idle chain keeps only its
+ * publish-time stamps. */
+TEST(slot_pressure_evicts_an_idle_conversations_snapshots_before_an_actives) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/7);
+
+    const auto active = tok_run(7000, 384);
+    publish(f, 1, active, 384);
+    f.kv.free_sequence(1);
+    const std::vector<BlockHash> ah = chain_of(active);
+    for (int64_t pos : {64, 128, 192, 256}) ckpt_at(f, 1, ah, pos);
+
+    const auto idle = tok_run(500000, 384);
+    publish(f, 2, idle, 384);
+    f.kv.free_sequence(2);
+    const std::vector<BlockHash> ih = chain_of(idle);
+    for (int64_t pos : {64, 128, 192}) ckpt_at(f, 2, ih, pos);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 0ll);
+
+    /* The active conversation returns: hit takes over its chain and publish refreshes it. */
+    auto turn = active;
+    for (int i = 0; i < 32; ++i) turn.push_back(2000000 + i);
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.lookup(turn, {}, nullptr, nullptr, 3).n_linear_tokens, 256);
+    publish(f, 3, turn, (int64_t)turn.size());
+    f.kv.free_sequence(3);
+    /* The active conversation keeps returning while the idle one stays untouched. */
+    for (int k = 0; k < 16; ++k) {
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn, {}, nullptr, nullptr, 3).n_linear_tokens, 256);
+    }
+
+    /* Three new snapshots on a fresh chain force three evictions. */
+    const auto fresh = tok_run(900000, 384);
+    publish(f, 4, fresh, 384);
+    f.kv.free_sequence(4);
+    const std::vector<BlockHash> fh = chain_of(fresh);
+    for (int64_t pos : {64, 128, 192}) ckpt_at(f, 4, fh, pos);
+
+    CHECK(f.pc.checkpoints(2).empty());                    /* idle lost all three */
+    CHECK(f.pc.checkpoints(3) == (std::vector<int64_t>{ 64, 128, 192, 256 }));
+    CHECK(f.pc.checkpoints(4) == (std::vector<int64_t>{ 64, 128, 192 }));
+    CHECK_EQ(f.pc.stats().ckpt_lru, 3ll);
+    CHECK_EQ(f.pc.stats().ckpt_retired, 0ll);
 }
 
 /* What a session needs from the store, and that retention holds it to that: a 200K-token session
@@ -8050,6 +8322,7 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
         REQUIRE(f.kv.ckpt_stage() != nullptr);
         CHECK_EQ(f.kv.ckpt_stage_bytes(), f.kv.checkpoint_live_bytes());
+        CHECK_EQ(f.kv.ckpt_stage_slots(), 1ll);
         CHECK_OK(f.kv.add_sequence(1));
         CHECK_OK(f.kv.ensure(1, 16));
         const std::vector<int32_t> a = slots_of(f.kv, 1);
@@ -8071,6 +8344,64 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct), f.kv.checkpoint_ptr(staged), nb), 0);
         rad_stream_destroy(st);
     }
+}
+
+/* Several checkpoints inside one chunk (--checkpoint-inside, Config::ckpt_inside_count): the stage
+ * holds one snapshot each, a snapshot's bytes apart rounded to the alignment, and snapshot k goes
+ * to its host slot as a direct save of the same state would, byte for byte, without touching the
+ * others. */
+TEST(a_stage_for_checkpoints_inside_a_chunk_holds_one_snapshot_each) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 8;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.max_tok = 4 * f.cfg.checkpoint_interval;   /* four intervals a chunk: four snapshots */
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    REQUIRE(f.kv.ckpt_stage() != nullptr);
+    CHECK_EQ(f.kv.ckpt_stage_slots(), 4ll);
+    const int64_t one = f.kv.checkpoint_live_bytes();
+    CHECK(f.kv.ckpt_stage_slot_bytes() >= one);
+    CHECK_EQ(f.kv.ckpt_stage_bytes(), 3 * f.kv.ckpt_stage_slot_bytes() + one);
+    CHECK(f.kv.ckpt_stage(3) != nullptr);
+    CHECK(f.kv.ckpt_stage(4) == nullptr);
+    CHECK(f.kv.ckpt_stage(-1) == nullptr);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 16));
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    const size_t nb = (size_t)f.kv.checkpoint_bytes();
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    /* Two states, as two cuts of one step leave them: each into its own snapshot. */
+    int32_t direct[2] = { -1, -1 }, staged[2] = { -1, -1 };
+    for (int k = 0; k < 2; ++k) {
+        fill_states(f.kv, k);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&direct[k]), RAD_OK);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&staged[k]), RAD_OK);
+        std::memset(f.kv.checkpoint_ptr(direct[k]), 0xA5, nb);
+        std::memset(f.kv.checkpoint_ptr(staged[k]), 0x5A, nb);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), direct[k], st));
+        CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                            [](size_t, int64_t) { return false; }, k));
+        CHECK_OK(rad_stream_sync(st));
+    }
+    /* Out of order, after both: snapshot 1 did not overwrite snapshot 0. */
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[1], st, 1));
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[0], st, 0));
+    CHECK_OK(rad_stream_sync(st));
+    for (int k = 0; k < 2; ++k)
+        CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct[k]), f.kv.checkpoint_ptr(staged[k]), nb), 0);
+    CHECK(std::memcmp(f.kv.checkpoint_ptr(staged[0]), f.kv.checkpoint_ptr(staged[1]), nb) != 0);
+    /* Past the stage: refused, not written. */
+    CHECK(f.kv.checkpoint_stage_out(staged[0], st, 4) < 0);
+    rad_stream_destroy(st);
+
+    /* Off, the stage stays the single snapshot of a spanned tail, or none. */
+    Fixture g;
+    g.cfg.checkpoint_slots = 8;
+    g.cfg.max_tok = 4 * g.cfg.checkpoint_interval;
+    REQUIRE_EQ(g.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK(g.kv.ckpt_stage() == nullptr);
+    CHECK_EQ(g.kv.ckpt_stage_slots(), 0ll);
 }
 
 /* A model with a sliding window and no linear state snapshots the window behind a checkpoint:

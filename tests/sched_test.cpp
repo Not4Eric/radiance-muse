@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <new>
 #include <string>
@@ -1387,6 +1388,202 @@ TEST(a_tail_snapshot_inside_the_last_chunk_has_no_quarter_interval_floor) {
         g.commit_plain();
     }
     CHECK_EQ(b_ck, 2048);
+}
+
+/* --checkpoint-inside: a Fixture whose prefill keeps its interval checkpoints inside a chunk of
+ * the budget -- interval 2048, budget 8192, quantum 64 -- with the stage holding four (the
+ * engine's cap of eight, under the four intervals the budget crosses). */
+static void inside_fixture(Fixture& f, bool exact = false) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/32768);
+    f.prog.meta.n_ctx_train = 32768;
+    f.cfg.checkpoint_interval = 2048;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.prefix_exact = exact;
+}
+
+/* A prefill alone in its step takes the budget's chunk, not the interval's, and the interval's
+ * checkpoints inside it: every boundary it crosses, the tail snapshot at the last quantum boundary
+ * (nearest), a chat prompt's at its history's end with none past it, the request's own point; a
+ * chunk with more than the stage holds ends at the next one. Without the stage's count set, every
+ * interval splits the chunk as before. */
+TEST(a_lone_prefill_keeps_its_interval_checkpoints_inside_a_budget_chunk) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    /* The first chunk: the whole budget, three boundaries inside, the fourth its end's. */
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    /* From a resume off the grid: four inside, the chunk's end between two boundaries. */
+    CHECK_EQ(f.sch.plan_chunk(7040, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 14336);
+    CHECK(pos() == std::vector<int64_t>({ 8192, 10240, 12288 }));
+    /* The last chunk: a boundary and the tail snapshot at the last quantum boundary, both inside,
+     * however few rows the tail is past the boundary below it (it cuts nothing). */
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 19968);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 18500, 8192, &ck, 0, nullptr, &more), 2116);
+    CHECK_EQ(ck, 18496);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    /* More than the stage holds: the request's own point (on its quantum) makes five, so the chunk
+     * ends at the fifth, which is its end's. */
+    CHECK_EQ(f.sch.plan_chunk(1024, 20000, 8192, &ck, 3000, nullptr, &more), 7168);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 2944, 4096, 6144 }));
+    /* A chat prompt: boundaries up to where its history ends and the snapshot there, none past. */
+    Request r;
+    r.history_end = 5000;
+    CHECK_EQ(f.sch.plan_chunk(0, 12000, 8192, &ck, 0, &r, &more), 8192);
+    CHECK_EQ(ck, 4992);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096 }));
+    /* A prompt shorter than an interval keeps none (the tail rule's first-interval floor). */
+    CHECK_EQ(f.sch.plan_chunk(0, 1500, 8192, &ck, 0, nullptr, &more), 1500);
+    CHECK_EQ(ck, -1ll);
+    CHECK_EQ(more.n, 0);
+    /* --prefill-tail-snapshot off: the boundaries only. */
+    Fixture t;
+    inside_fixture(t);
+    t.cfg.prefill_tail_snapshot = false;
+    CHECK_OK(t.start());
+    t.sch.set_inside_cuts(t.sch.geometry().inside);
+    CHECK_EQ(t.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    /* Not set (the engine sets it once the stage is carved): the interval splits the chunk. */
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    CHECK_EQ(more.n, 0);
+}
+
+/* Under --prefix-resume exact with --checkpoint-inside on, the resume grid is the interval: every
+ * interval checkpoint is a resume point, the tail snapshot is the boundary below the prompt's end
+ * (inside its last chunk), and a chunk split at every interval, as a shared step's is, starts on
+ * that grid too. */
+TEST(under_exact_the_checkpoints_inside_a_chunk_put_the_grid_on_the_interval) {
+    Fixture f;
+    inside_fixture(f, /*exact=*/true);
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().exact);
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    CHECK_EQ(f.sch.geometry().grid, 2048ll);
+    f.sch.set_inside_cuts(4);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    CHECK_EQ(f.sch.tail_checkpoint(20000), 18432ll);
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    /* Without --checkpoint-inside the exact grid is the budget chunk's, as before. */
+    Fixture g;
+    inside_fixture(g, /*exact=*/true);
+    g.cfg.ckpt_inside_cuts = 0;
+    CHECK_OK(g.start());
+    CHECK_EQ(g.sch.geometry().inside, 0ll);
+}
+
+/* The step sequence of a lone prefill: each chunk the budget's, every checkpoint inside it
+ * reserved, handed to the plugin as cuts (RadBatch::ckpt_cut, ckpt_cu = {0, c_1..c_n, n_tok}) and
+ * committed with the chunk, in order. */
+TEST(a_lone_prefill_commits_every_checkpoint_inside_its_chunks) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    const uint64_t a = f.submit(20000, 2);
+    REQUIRE(a != 0);
+    struct Want { int32_t n; std::vector<int32_t> more; int32_t tok; std::vector<int32_t> cu; };
+    const std::vector<Want> want = {
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 3616, { 2047 }, 19968 - 16384 - 1, { 0, 2048, 3584, 3616 } },
+    };
+    for (const Want& w : want) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        const StepEntry& e = f.sch.plan().e[0];
+        CHECK_EQ(e.seq, a);
+        CHECK_EQ(e.n_tokens, w.n);
+        CHECK_EQ(e.ckpt_tok, w.tok);
+        CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) == w.more);
+        CHECK_EQ(b->ckpt_cut, w.cu[1]);
+        REQUIRE(b->ckpt_cu != nullptr);
+        CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + w.cu.size()) == w.cu);
+        f.commit_plain();
+    }
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 4096, 6144, 8192, 10240, 12288, 14336,
+                                                   16384, 18432, 19968 }));
+    CHECK(f.pc.aborted.empty());
+}
+
+/* A checkpoint the store refuses is not taken: the plugin is handed one cut fewer, the others
+ * stand. */
+TEST(a_refused_checkpoint_inside_a_chunk_is_a_cut_fewer) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    f.pc.refuse = { 4096 };
+    REQUIRE(f.submit(9000, 2) != 0);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    const StepEntry& e = f.sch.plan().e[0];
+    CHECK_EQ(e.n_tokens, 8192);
+    CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) ==
+          std::vector<int32_t>({ 2047, 6143 }));
+    CHECK_EQ(e.ckpt_tok, 8191);
+    CHECK_EQ(b->ckpt_cut, 2048);
+    CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + 4) == std::vector<int32_t>({ 0, 2048, 6144, 8192 }));
+    f.commit_plain();
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 6144, 8192 }));
+}
+
+/* A prefill that shares its step (another request admitted, a decode row) is planned as without
+ * --checkpoint-inside: its chunks split at the interval and no checkpoint lies inside one, so the
+ * batch hands the plugin no cut. Alone again, it takes its checkpoints inside. */
+TEST(a_prefill_sharing_its_step_splits_at_the_interval_as_before) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    REQUIRE(f.submit(9000, 2) != 0);
+    REQUIRE(f.submit(9000, 2) != 0);
+    int shared = 0, lone_inside = 0, bad = 0;
+    for (int k = 0; k < 40; ++k) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepPlan& p = f.sch.plan();
+        if (p.e.size() > 1) {
+            ++shared;
+            bad += b->ckpt_cut != 0;
+            for (const StepEntry& e : p.e) {
+                bad += e.n_ckpt_more != 0;
+                bad += e.ckpt_tok >= 0 && e.ckpt_tok + 1 != e.n_tokens;
+                bad += e.is_prefill && e.n_tokens > 2048;
+            }
+        } else if (p.e[0].n_ckpt_more > 0) {
+            ++lone_inside;
+        }
+        f.commit_plain();
+    }
+    CHECK(shared > 0);
+    CHECK_EQ(bad, 0);
+    (void)lone_inside;
+    CHECK(f.pc.aborted.empty());
 }
 
 /* A span moves no checkpoint and no piece, from a prompt's start or from any checkpoint a turn
@@ -4634,6 +4831,349 @@ TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_on
     }
 }
 
+namespace {
+struct ColdRun {
+    std::vector<int64_t> committed;   /* checkpoints a later hit can resume from */
+    int64_t stale = 0;                /* planned, then dropped for want of a context pass */
+    int chunks = 0, passes = 0;       /* prefill steps, and drafter context passes behind them */
+};
+/* A cold prompt alone on the server, prefilled in 512-token chunks (or, under --prefix-resume
+ * exact, in chunks of `exact_chunk`) beside a block drafter with a 512-token window. The scheduler
+ * is driven in the engine's order, the context pass ahead of the commit; no engine runs, so the
+ * loop applies Engine::issue_block_drafter's rule itself: a checkpoint with no pass behind it is
+ * reported stale. `linear`: a trunk with linear state, whose slots do not carry the drafter's
+ * window; otherwise a trunk with a sliding window, whose slots do. */
+ColdRun cold_prefill(int n_prompt, int64_t interval, bool linear, const char* policy = nullptr,
+                     int64_t checkpoint_at = 0, int64_t exact_chunk = 0) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/exact_chunk ? exact_chunk : 512,
+              /*max_ctx=*/8192, /*windowed=*/!linear, linear);
+    f.cfg.prefix_exact = exact_chunk > 0;
+    f.cfg.n_spec = 7;
+    f.cfg.checkpoint_interval = interval;
+    if (policy) f.cfg.checkpoint_policy = policy;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 512;
+    f.add_draft_window("draft", 512, /*drafter_flag=*/true);
+    if (!linear) f.kv.snap = { 1, 2 };            /* the trunk's window and the drafter's */
+    CHECK_OK(f.start());
+    ColdRun r;
+    auto rq = f.request(n_prompt, 64);
+    rq->checkpoint_at = checkpoint_at;
+    const uint64_t a = f.add(std::move(rq));
+    Scheduler::BlockRow rows[4];
+    for (int st = 0; st < 40 && f.sch.find(a)->output.empty(); ++st) {
+        CHECK(f.sch.step() != nullptr);
+        (void)f.sch.block_begin(8, 7, 512, 99, rows, 4, /*on_card=*/true);
+        const bool pass = f.sch.block_context(st) != nullptr;
+        ++r.chunks;
+        r.passes += pass;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (!linear && !pass && e.ckpt_slot >= 0 && e.ckpt_tok >= 0)
+                f.sch.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        f.commit_plain(11);
+        f.sch.block_end();
+    }
+    r.committed = f.pc.committed;
+    r.stale = f.sch.metrics().draft_window_stale_ckpts;
+    return r;
+}
+}  /* namespace */
+
+/* Where the drafter's window rides in the snapshot, a long cold prompt keeps every checkpoint it
+ * plans: the context pass runs behind the chunks a checkpoint's window covers, not only behind the
+ * prompt's last ones. A request that shares part of the prompt resumes from them. */
+TEST(a_cold_prefill_commits_every_checkpoint_that_carries_the_drafters_window) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/false);
+    const std::vector<int64_t> want = { 512, 1024, 1536, 2048, 2560, 3072, 3584, 3984 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 8);
+    CHECK_EQ(r.passes, 8);
+}
+
+/* Chunks no checkpoint's window reaches still skip the pass: with an interval of four chunks, those
+ * ending 512 and 1024 tokens into each interval (the margin is a window and 64 tokens), and
+ * under tip-only all but the prompt's last ones and those behind a requested checkpoint. */
+TEST(a_cold_prefill_skips_the_drafters_context_pass_where_no_checkpoint_reads_it) {
+    const ColdRun r = cold_prefill(6100, 2048, /*linear=*/false);
+    const std::vector<int64_t> want = { 2048, 4096, 6080 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 12);
+    CHECK_EQ(r.passes, 6);
+
+    const ColdRun t = cold_prefill(6100, 512, /*linear=*/false, "tip-only");
+    CHECK(t.committed == std::vector<int64_t>{ 6080 });
+    CHECK_EQ(t.stale, (int64_t)0);
+    CHECK_EQ(t.passes, 2);
+
+    const ColdRun k = cold_prefill(6100, 512, /*linear=*/false, "tip-only", /*checkpoint_at=*/2048);
+    const std::vector<int64_t> kept = { 2048, 6080 };
+    CHECK(k.committed == kept);
+    CHECK_EQ(k.stale, (int64_t)0);
+    CHECK_EQ(k.passes, 4);
+
+    /* --prefix-resume exact takes the tail where the last chunk starts, which with a chunk past the
+     * drafter's window is more than a window before the prompt's end. */
+    const ColdRun x = cold_prefill(7000, 512, /*linear=*/false, "tip-only", 0, /*exact_chunk=*/2048);
+    CHECK(x.committed == std::vector<int64_t>{ 6144 });
+    CHECK_EQ(x.stale, (int64_t)0);
+    CHECK_EQ(x.chunks, 4);
+    CHECK_EQ(x.passes, 2);
+}
+
+/* A model with linear state keeps the drafter's window out of its slots (no
+ * --checkpoint-draft-window): its checkpoints need no context pass, and only the chunks the
+ * drafter will read run one. */
+TEST(a_cold_prefill_of_a_linear_state_model_runs_the_context_pass_for_the_last_window_only) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/true);
+    CHECK_EQ((int)r.committed.size(), 8);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.passes, 3);
+}
+
+namespace {
+/* A sliding-window trunk with --reply-snapshot, and the engine's part of it: take what is due,
+ * reserve, copy, hand the pages back. */
+struct ReplyRig : Fixture {
+    explicit ReplyRig(bool on = true, int64_t draft_max_lanes = 0, bool drafter = false)
+        : Fixture(/*blocks=*/4096, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/8192,
+                  /*windowed=*/true, /*linear=*/false) {
+        kv.snap = { 1 };
+        pc.groups = { 0 };
+        if (drafter) {
+            cfg.n_spec = 7;
+            cfg.draft_max_lanes = draft_max_lanes;
+            prog.drafter.kind = RAD_DRAFT_BLOCK;
+            prog.drafter.depth = 7;
+            prog.drafter.window = 64;
+            add_draft_window("draft", 64, /*drafter_flag=*/true);
+            kv.snap = { 1, 2 };
+        }
+        CHECK_OK(start());
+        sch.set_reply_snapshot(on);
+    }
+    std::vector<Scheduler::ReplyDue> save() {
+        std::vector<Scheduler::ReplyDue> due;
+        sch.locked([&] {
+            due = sch.take_replies_locked();
+            for (const Scheduler::ReplyDue& d : due) {
+                CHECK(kv.has_sequence(d.id));      /* its pages are still there to copy */
+                sch.finish_reply_locked(d, sch.reserve_reply_locked(d));
+            }
+            return 0;
+        });
+        CHECK(!sch.replies_due());
+        return due;
+    }
+    /* Prefills `id` and decodes until it has `n` tokens of output. */
+    void decode_to(uint64_t id, size_t n) {
+        for (int st = 0; st < 2000 && sch.find(id)->output.size() < n; ++st) step_commit(11);
+    }
+    bool committed(int64_t pos) const {
+        return std::find(pc.committed.begin(), pc.committed.end(), pos) != pc.committed.end();
+    }
+};
+}  /* namespace */
+
+/* A reply that ends, by its stop token or by max_tokens, is due one snapshot at the last block
+ * boundary it computed. Its pages wait for the copy and go back right behind it; nothing is due
+ * while it decodes. The last token of a reply is never computed: 600 + 101 tokens end at 700. */
+TEST(a_reply_that_ends_is_due_one_window_snapshot_at_its_end) {
+    for (const bool by_length : { false, true }) {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, by_length ? 101 : 0);
+        f.decode_to(a, 100);
+        CHECK(!f.sch.replies_due());
+        CHECK(f.pc.replies.empty());
+        f.step_commit(11, by_length ? 0 : 1);
+        CHECK(f.sch.find(a)->state == ReqState::Finished);
+        CHECK(f.sch.replies_due());
+        CHECK(f.kv.has_sequence(a));
+        const auto due = f.save();
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].id, a);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.committed(688));
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+        CHECK(f.save().empty());
+        REQUIRE(!f.pc.published.empty());
+        CHECK_EQ(f.pc.published.back().n_tokens, (int64_t)700);
+        CHECK_OK(f.sch.reap(a));
+    }
+}
+
+/* Off, a request closes as it did: nothing due, nothing asked of the cache, the blocks back at the
+ * commit. */
+TEST(without_reply_snapshot_a_finished_request_gives_its_blocks_back_at_once) {
+    ReplyRig f(/*on=*/false);
+    const uint64_t a = f.submit(600, 101), b = f.submit(600, 200);
+    f.decode_to(b, 101);
+    CHECK(f.sch.find(a)->state == ReqState::Finished);
+    CHECK(!f.sch.replies_due());
+    CHECK(!f.sch.has_deferred());
+    CHECK(!f.kv.has_sequence(a));
+    CHECK_OK(f.sch.cancel(b));
+    CHECK(!f.sch.replies_due());
+    CHECK(!f.kv.has_sequence(b));
+    CHECK(f.pc.replies.empty());
+}
+
+/* A cancelled reply is kept too: between steps, and while a step and the one issued ahead of it
+ * still name the request, whose pages then go back only behind those steps. A request reaped before
+ * the copy keeps its tokens until it. */
+TEST(a_cancelled_reply_is_kept_and_its_pages_wait_for_the_copy_and_the_steps) {
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 400);
+        f.decode_to(a, 101);
+        CHECK_OK(f.sch.cancel(a));
+        CHECK(f.sch.replies_due());
+        CHECK_OK(f.sch.reap(a));
+        CHECK(f.sch.find(a) != nullptr);
+        const auto due = f.save();
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.sch.find(a) == nullptr);
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 400);
+        f.decode_to(a, 101);
+        f.sch.find(a)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE(f.sch.step_next() != nullptr);
+        CHECK_OK(f.sch.cancel(a));
+        const auto due = f.save();                 /* what is committed: the step in flight is not */
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.kv.has_sequence(a));
+        f.commit_plain(11);
+        CHECK(f.kv.has_sequence(a));               /* the step issued ahead writes them */
+        f.sch.promote_next();
+        f.commit_plain(11);
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+    }
+}
+
+/* Two replies: one ends with a step issued ahead behind it, the other goes on, ends, and gets its
+ * own. */
+TEST(two_sequences_each_get_the_snapshot_of_their_own_reply) {
+    ReplyRig f;
+    const uint64_t a = f.submit(600, 400), b = f.submit(900, 400);
+    f.decode_to(b, 60);
+    f.decode_to(a, 60);
+    f.sch.find(a)->speculation_fixed = f.sch.find(b)->speculation_fixed = true;
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    const int64_t end_a = f.sch.find(a)->n_computed + 1;
+    const StepPlan& p = f.sch.plan();
+    std::vector<int32_t> acc(p.e.size(), 0), tok(p.e.size(), 11);
+    std::vector<uint8_t> eos(p.e.size(), 0);
+    for (size_t i = 0; i < p.e.size(); ++i) eos[i] = p.e[i].seq == a;
+    Scheduler::StepResult r;
+    r.n_seq = (int)p.e.size();
+    r.n_accepted = acc.data();
+    r.token = tok.data();
+    r.eos = eos.data();
+    CHECK_OK(f.sch.commit(r));
+    auto due = f.save();
+    REQUIRE_EQ(due.size(), (size_t)1);
+    CHECK_EQ(due[0].id, a);
+    CHECK_EQ(due[0].pos, end_a / 16 * 16);
+    CHECK(f.kv.has_sequence(a));
+    f.sch.promote_next();
+    f.commit_plain(11);
+    CHECK(!f.kv.has_sequence(a));
+    CHECK(f.sch.find(b)->state == ReqState::Running);
+    const int64_t end_b = f.sch.find(b)->n_computed + 1;
+    f.step_commit(11, /*eos=*/1);
+    due = f.save();
+    REQUIRE_EQ(due.size(), (size_t)1);
+    CHECK_EQ(due[0].id, b);
+    CHECK_EQ(due[0].pos, end_b / 16 * 16);
+    CHECK(!f.kv.has_sequence(b));
+}
+
+/* Nothing is due where a snapshot could not be read or would save nothing: a reply that crosses no
+ * block boundary, a failed request, a prompt still prefilling. A store with nothing to give up and
+ * an engine that stops give the pages back without one. */
+TEST(a_reply_without_a_snapshot_still_gives_its_pages_back) {
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(601, 5);
+        f.decode_to(a, 5);
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.kv.has_sequence(a));
+        const uint64_t b = f.submit(600, 400);
+        f.decode_to(b, 101);
+        CHECK_OK(f.sch.fail_request(b, RAD_E_STATE, "a test"));
+        CHECK(!f.sch.replies_due());
+        const uint64_t c = f.submit(3000, 400);
+        f.step_commit(11);
+        CHECK(f.sch.find(c)->output.empty());
+        CHECK_OK(f.sch.cancel(c));
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.sch.has_deferred());
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 101);
+        f.pc.refuse = { 688 };
+        f.decode_to(a, 101);
+        REQUIRE_EQ(f.save().size(), (size_t)1);
+        CHECK(!f.committed(688));
+        CHECK(!f.kv.has_sequence(a));
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 101);
+        f.decode_to(a, 101);
+        CHECK(f.sch.replies_due());
+        f.sch.shutdown("stopping");
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.kv.has_sequence(a));
+    }
+}
+
+/* The drafter's window behind the reply's end is whole while its context pass runs behind every
+ * step. Where --draft-max-lanes skipped passes, no snapshot until the window has slid past them. */
+TEST(a_reply_whose_drafter_window_has_a_hole_takes_no_snapshot) {
+    for (const int after : { -1, 0, 20, 90 }) {     /* steps behind the gated ones; -1: never gated */
+        ReplyRig f(/*on=*/true, /*draft_max_lanes=*/1, /*drafter=*/true);
+        const uint64_t a = f.submit(600, 0, 0, /*ignore_eos=*/false);
+        Scheduler::BlockRow rows[4];
+        auto step = [&](uint8_t eos) {
+            REQUIRE(f.sch.step() != nullptr);
+            (void)f.sch.block_begin(8, 7, 64, 99, rows, 4, /*on_card=*/true);
+            (void)f.sch.block_context(0);
+            CHECK_OK(f.commit(11, eos));
+            f.sch.block_end();
+        };
+        while (f.sch.find(a)->output.size() < 40) step(0);
+        if (after >= 0) {
+            const uint64_t b = f.submit(100, 0);
+            while (f.sch.find(b)->output.size() < 6) step(0);
+            CHECK(f.sch.metrics().draft_gated_steps > 0);
+            if (after > 0) {
+                CHECK_OK(f.sch.cancel(b));
+                for (int i = 1; i < after; ++i) step(0);
+            }
+        }
+        step(1);
+        CHECK(f.sch.find(a)->state == ReqState::Finished);
+        bool due_a = false;
+        for (const auto& d : f.save()) due_a = due_a || d.id == a;
+        CHECK_EQ(due_a, after < 0 || after == 90);
+        CHECK(!f.kv.has_sequence(a));
+    }
+}
+
 /* Linear state, a windowed trunk group, and a split drafter (RadDrafterDecl::window 0)
  * whose own window group is not prefix-cached. With the drafter's window in the checkpoint slot
  * (--checkpoint-draft-window: KVManager::window_snapshot of the drafter's group) a hit resumes at
@@ -6419,6 +6959,7 @@ TEST(the_adaptive_window_is_not_fed_by_prompt_lookup) {
         const StepEntry& e = f.sch.plan().e[0];
         if (e.n_spec > 0) {
             CHECK(e.ngram);
+            CHECK(f.sch.plan().lone_lookup());
             CHECK(e.n_spec <= f.sch.draft().step_window());
             ++lookups;
         }
@@ -10275,6 +10816,48 @@ TEST(a_verify_step_at_the_max_tokens_edge_streams_exactly_max_tokens) {
     CHECK_EQ(r->finish_reason, std::string("length"));
 }
 
+/* A reply whose end-of-generation token is the last one max_tokens or the context allows is
+ * complete, and says so: the server claims a tool call only from a stop. A verify step the limit
+ * cut before its end token was emitted, and a reply with no end token, are cut. */
+TEST(a_reply_that_ends_on_its_last_allowed_token_is_a_stop) {
+    struct Case { int n_prompt, max_tokens, n_accept; uint8_t eos; bool ignore; int n_out; bool stop; };
+    for (const Case& c : {
+             Case{40, 1, 0, 1, false, 1, true},     /* the prefill's own token is the end */
+             Case{40, 1, 0, 0, false, 1, false},
+             Case{40, 1, 0, 1, true, 1, false},     /* ignore_eos: a token like any other */
+             Case{40, 4, 2, 1, false, 4, true},     /* 5, two drafts, the end as the 4th */
+             Case{40, 4, 2, 0, false, 4, false},
+             Case{40, 4, 2, 1, true, 4, false},
+             Case{40, 3, 2, 1, false, 3, false},    /* the end token is one past the limit */
+             Case{40, 4, 4, 1, false, 4, false},    /* the drafts alone pass it */
+             Case{166, 0, 2, 1, false, 4, true},    /* the same three on the context's edge, 170 */
+             Case{166, 0, 2, 0, false, 4, false},
+             Case{167, 0, 2, 1, false, 3, false} }) {
+        server::Sink sink;
+        Fixture f;
+        f.cfg.max_ctx = 170;
+        f.start_spec(4);
+        auto r = f.request(c.n_prompt, c.max_tokens);
+        r->sink = &sink;
+        r->ignore_eos = c.ignore;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        if (c.max_tokens == 1) {
+            f.step_commit(9, c.eos);
+        } else {
+            f.step_commit(5);
+            CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+            /* The planner cuts the window to the room left, so the accept count is held to it. */
+            f.step_commit(9, c.eos, [&](const StepEntry& e) { return std::min(c.n_accept, e.n_spec); });
+        }
+        REQUIRE(sink.done());
+        CHECK_EQ(sink.n_produced(), (int64_t)c.n_out);
+        CHECK_EQ(f.sch.find(id)->finish_reason, std::string(c.stop ? "stop" : "length"));
+        CHECK_EQ((int)sink.finish_reason(),
+                 (int)(c.stop ? server::Finish::Stop : server::Finish::Length));
+    }
+}
+
 /* The context bounds the stream the same way, with no max_tokens at all. */
 TEST(a_verify_step_at_the_context_edge_streams_exactly_the_room_left) {
     server::Sink sink;
@@ -11369,6 +11952,57 @@ TEST(scored_prompt_rows_follow_the_sampler_rows_in_entry_order) {
     CHECK(ok);
 }
 
+/* ================================================================== the coarse head */
+/* RadBatch::coarse_head: set when every sampled row belongs to a request that draws from a row's
+ * best candidates, and never when the program has no use for it. */
+TEST(a_step_reads_the_coarse_head_only_when_every_row_can) {
+    auto flag = [](bool on, const std::function<void(Request&)>& second) {
+        Fixture f;
+        f.prog.coarse_on = on;
+        CHECK_OK(f.start());
+        auto a = f.request(40, 8);
+        a->sp.temp = 0.0f;
+        a->sp.grammar_lazy = true;                 /* a mask is no reason to read the whole row */
+        a->sp.suppress_tokens = { 5 };
+        a->sp.thinking_min_tokens = 4;
+        f.add(std::move(a));
+        auto b = f.request(40, 8);
+        for (int32_t& t : b->prompt) t += 5000;    /* not the first one's: it would wait for it */
+        b->sp.temp = 0.0f;
+        second(*b);
+        f.add(std::move(b));
+        const RadBatch* p = f.step_req();          /* both prompts */
+        CHECK_EQ(p->n_out, (int64_t)2);
+        const int32_t first = p->coarse_head;
+        f.commit_plain();
+        p = f.step_req();                          /* both decode */
+        CHECK_EQ(p->n_out, (int64_t)2);
+        CHECK_EQ(p->coarse_head, first);
+        return first;
+    };
+    CHECK_EQ(flag(true, [](Request&) {}), 1);
+    CHECK_EQ(flag(false, [](Request&) {}), 0);
+    auto draws = [&](float temp, int top_k, float top_p, float min_p) {
+        return flag(true, [=](Request& r) {
+            r.sp.temp = temp; r.sp.top_k = top_k; r.sp.top_p = top_p; r.sp.min_p = min_p;
+        });
+    };
+    CHECK_EQ(draws(1.0f, 20, 0.95f, 0.0f), 1);
+    CHECK_EQ(draws(1.0f, 129, 1.0f, 0.0f), 0);
+    CHECK_EQ(draws(1.0f, 0, 0.8f, 0.0f), 0);       /* top-p keeps hundreds of tokens of a flat row */
+    CHECK_EQ(draws(1.0f, 0, 1.0f, 0.005f), 1);
+    CHECK_EQ(draws(2.0f, 0, 1.0f, 0.005f), 0);     /* the same min-p reaches twice as far down */
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.rep_penalty = 1.1f; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.pres_penalty = 1.0f; r.sp.penalty_last_n = 0; }), 1);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.dry_multiplier = 0.8f; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.ngram_ban_n = 3; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.n_probs = 0; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) {
+        r.token_scores = std::make_shared<TokenScores>();
+        r.token_scores->tokens = { 1, 2 };
+    }), 0);
+}
+
 /* ================================================================== the linear-state chunk walk */
 /* state_chunk_bounds and state_chunk_seq against a per-token definition: tokens belong to the same
  * chunk exactly when they are in the same sequence and the same absolute multiple of C. A chunk
@@ -12250,6 +12884,7 @@ TEST(a_recurring_history_selects_a_suffix_step_in_place_of_the_heads_draft) {
     const StepEntry& e = f.sch.plan().e[0];
     CHECK(e.suffix);
     CHECK(e.ngram);
+    CHECK(f.sch.plan().lone_lookup());
     CHECK_EQ(e.n_spec, 8);
     CHECK(e.draft_parent == nullptr);
     const Request* rq = f.sch.find(a);
@@ -12282,6 +12917,7 @@ TEST(without_a_recurrence_or_with_the_flag_off_the_heads_draft_is_verified_as_be
         CHECK_EQ(b->n_spec, 3);
         CHECK(!f.sch.plan().e[0].suffix);
         CHECK(!f.sch.plan().e[0].ngram);
+        CHECK(!f.sch.plan().lone_lookup());
         CHECK(!f.sch.find(a)->draft_suffix);
         for (int j = 0; j < 3; ++j) CHECK_EQ(f.sch.find(a)->draft[j], kHeadDraft[j]);
     }
@@ -12425,6 +13061,7 @@ TEST(a_suffix_row_and_an_adaptive_depth_row_share_a_step) {
     CHECK(!p.e[ib].suffix);
     CHECK_EQ(p.e[ib].n_spec, 2);
     CHECK(!p.e[ib].req->draft_suffix);
+    CHECK(!p.lone_lookup());                 /* b still needs a whole chain */
     CHECK_EQ(bt->n_spec, 8);
     CHECK_EQ(bt->n_tok, 9 + 3);
     for (int j = 0; j < 2; ++j) CHECK_EQ(f.sch.find(b)->draft[j], kHeadDraft[j]);
@@ -12889,6 +13526,133 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     f.commit_plain(1);
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
+}
+
+/* ================================================================== the auto prefill chunk */
+/* autochunk_choose (core/sched/geometry.h): where routed experts are read from host memory the
+ * chunk is raised until compute covers the link, under a cap and an arena share of the card. */
+static AutoChunkIn autochunk_in(int64_t experts_gib, int64_t resident_gib) {
+    AutoChunkIn in;
+    in.expert_bytes   = experts_gib << 30;
+    in.resident_bytes = resident_gib << 30;
+    in.arena_base     = 1ll << 30;                 /* 1 GiB at 2048, as the 95B model's 1.06 GiB */
+    in.arena_cap      = 7ll << 29;                 /* 3.5 GiB at the 8192 cap */
+    in.vram_capacity  = 32ll << 30;
+    return in;
+}
+
+TEST(autochunk_keeps_the_default_when_every_expert_is_on_the_card) {
+    const AutoChunkOut o = autochunk_choose(autochunk_in(20, 20));
+    CHECK_EQ(o.tok, kAutoChunkBase);
+    CHECK_EQ(o.staged_bytes, 0ll);
+    CHECK_EQ(autochunk_choose(autochunk_in(20, 25)).tok, kAutoChunkBase);   /* resident past the plane */
+}
+
+TEST(autochunk_keeps_the_default_when_little_is_read_from_host_memory) {
+    /* 1 GiB at 12 GB/s is 0.09 s, which 2048 tokens at 4000 tokens/s (0.5 s) cover. */
+    const AutoChunkOut o = autochunk_choose(autochunk_in(20, 19));
+    CHECK_EQ(o.tok, kAutoChunkBase);
+    CHECK_EQ(o.staged_bytes, 1ll << 30);
+    CHECK(!o.arena_limited);
+}
+
+TEST(autochunk_rises_one_doubling_at_a_time_and_stops_at_the_cap) {
+    /* 4 GiB: 0.36 s link, 1431 tokens wanted, still 2048. 8 GiB: 0.72 s, 2863 tokens, 4096. */
+    CHECK_EQ(autochunk_choose(autochunk_in(20, 16)).tok, 2048ll);
+    const AutoChunkOut a = autochunk_choose(autochunk_in(20, 12));
+    CHECK_EQ(a.tok, 4096ll);
+    CHECK_EQ(a.wanted_tok, 2863ll);
+    /* 25 GiB staged: 2.2 s, 8900 tokens wanted, past the cap. */
+    const AutoChunkOut b = autochunk_choose(autochunk_in(30, 5));
+    CHECK_EQ(b.tok, kAutoChunkCap);
+    CHECK(b.wanted_tok > kAutoChunkCap);
+    CHECK(!b.arena_limited);
+}
+
+TEST(autochunk_is_held_back_by_the_arena_share_of_the_card) {
+    AutoChunkIn in = autochunk_in(30, 5);
+    in.vram_capacity = 16ll << 30;                 /* 1/8 of the card is 2 GiB: 2048 + 1 GiB per 2731 */
+    const AutoChunkOut o = autochunk_choose(in);
+    CHECK(o.arena_limited);
+    CHECK(o.tok < kAutoChunkCap);
+    CHECK(o.tok >= kAutoChunkBase);
+    CHECK(o.arena_at_tok <= in.vram_capacity / kAutoChunkArenaShare);
+    in.vram_capacity = 4ll << 30;                  /* a share under the arena at 2048: the default stands */
+    CHECK_EQ(autochunk_choose(in).tok, kAutoChunkBase);
+}
+
+TEST(autochunk_rounds_down_to_the_quantum_and_never_below_the_default) {
+    AutoChunkIn in = autochunk_in(30, 5);
+    in.cap_tok = 7000;                             /* a cap that is no power of two times 2048 */
+    in.quantum = 192;
+    const AutoChunkOut o = autochunk_choose(in);
+    CHECK_EQ(o.tok % 192, 0ll);
+    CHECK(o.tok >= kAutoChunkBase);
+    CHECK(o.tok <= 7000);
+    in.quantum = 4096;                             /* a quantum above the default: never below it */
+    CHECK(autochunk_choose(in).tok >= kAutoChunkBase);
+}
+
+TEST(autochunk_defaults_match_the_config_defaults) {
+    Config c;
+    CHECK_EQ(c.max_tok, kAutoChunkBase);
+    CHECK_EQ(c.checkpoint_interval, kAutoChunkBase);
+}
+
+/* The arena ladder: a raised chunk keeps the default's levels, so a step above the default's top level
+ * (1024 here) is staged. Default and named chunks keep today's levels exactly. */
+static bool ladder_is(const std::vector<int64_t>& v, std::initializer_list<int64_t> w) {
+    return v.size() == w.size() && std::equal(v.begin(), v.end(), w.begin());
+}
+
+TEST(arena_ladder_default_and_named_chunks_keep_today_s_levels) {
+    CHECK(ladder_is(arena_ladder(256, 2048, 0, false), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 4096, 0, false), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 8192, 0, false), { 256, 1024, 4096 }));   /* named by the operator */
+    CHECK(ladder_is(arena_ladder(256, 16384, 0, false), { 256, 1024, 4096 }));
+    CHECK(ladder_is(arena_ladder(256, 1024, 0, false), { 256 }));
+}
+
+TEST(arena_ladder_raised_chunk_stops_where_the_default_stops) {
+    CHECK(ladder_is(arena_ladder(256, 8192, 0, true), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 4096, 0, true), { 256, 1024 }));
+    CHECK(ladder_is(arena_ladder(256, 6144, 0, true), { 256, 1024 }));
+    /* with a larger smallest level the ladder is what the default's is */
+    CHECK(ladder_is(arena_ladder(2048, 8192, 0, true), {}));
+    CHECK(arena_ladder(256, 8192, 0, true) == arena_ladder(256, kAutoChunkBase, 0, false));
+}
+
+TEST(arena_ladder_span_level_is_kept_for_a_span) {
+    CHECK(ladder_is(arena_ladder(256, 8192, 3000, false), { 256, 1024, 3000 }));
+}
+
+TEST(autochunk_skip_reason_names_each_case_and_is_empty_when_the_rule_applies) {
+    CHECK(autochunk_skip_reason(AutoChunkGate{}).empty());
+    int n = 0;
+    auto one = [&](auto set) {
+        AutoChunkGate g;
+        set(g);
+        const std::string r = autochunk_skip_reason(g);
+        CHECK(!r.empty());
+        ++n;
+        return r;
+    };
+    CHECK(one([](AutoChunkGate& g) { g.named_max = true; }).find("named") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.tp = true; }).find("card") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.deterministic = true; }).find("deterministic") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.disk_tier = true; }).find("disk") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.kv_resident = true; }).find("KV") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.span = true; }).find("span") != std::string::npos);
+    CHECK(one([](AutoChunkGate& g) { g.max_not_default = true; g.lora = true; }).find("other means") != std::string::npos);
+    one([](AutoChunkGate& g) { g.debug_graph = true; });
+    one([](AutoChunkGate& g) { g.calib_or_kld = true; });
+    one([](AutoChunkGate& g) { g.no_host_pool = true; });
+    one([](AutoChunkGate& g) { g.lora = true; });
+    one([](AutoChunkGate& g) { g.cvec = true; });
+    one([](AutoChunkGate& g) { g.host_backend = true; });
+    one([](AutoChunkGate& g) { g.placement = true; });
+    one([](AutoChunkGate& g) { g.generator = true; });
+    CHECK_EQ(n, 15);
 }
 
 /* Non-final prefill chunks do not wait on the device in collect_step(). Crediting them at

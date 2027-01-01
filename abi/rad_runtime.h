@@ -379,7 +379,13 @@ typedef struct RadBatch {
      * rad_ckpt_snap for each stateful layer between them, so the snapshot is the state a chunk
      * ending at the checkpoint leaves, without a step of its own for the rows past it.
      * `ckpt_cu` is [3] device: {0, ckpt_cut, n_tok}, a piece's cu_seqlens at +0 and +1; null when
-     * ckpt_cut is 0. */
+     * ckpt_cut is 0.
+     *
+     * Several checkpoints inside one step (a plugin exporting rad_arch_ckpt_cuts above 1, under
+     * --checkpoint-inside): `ckpt_cut` is the first of them and `ckpt_cu` is [n + 2] device,
+     * {0, c_1, ..., c_n, n_tok}, n and the host rows from rad_ckpt_cuts; piece k's cu_seqlens at
+     * +k and +k+1. For n = 1 that is the [3] above, so a single-cut plugin never sees the
+     * difference. Additive (no field moves), so RAD_ABI_VERSION does not move. */
     int32_t        ckpt_cut;
     const int32_t* ckpt_cu;
     /* ---- appended in ABI 44 (image-span rows) ---- */
@@ -406,6 +412,14 @@ typedef struct RadBatch {
      * position and a sequence with no item has an empty range. On such a step mm_rows is null --
      * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
     const int32_t* mm_cu;
+
+    /* ---- appended after ABI 54 (the coarse head) */
+    /* Non-zero when the sampler reads no more than each logits row's best candidates and the
+     * program declared a coarse head (rad_declare_coarse_head). The plugin then issues the coarse
+     * head instead of its lm_head (and of the final softcap) and leaves the scores and the hidden
+     * rows in the declared buffers; the core computes the candidates' logits. Zero on every other
+     * step, and always for a program that declared none. */
+    int32_t coarse_head;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -1066,6 +1080,25 @@ int rad_step_fail(RadCtx* c, const char* what);
  * recurrence, once for every stateful group and layer the plugin holds. A no-op returning RAD_OK
  * on a step with no checkpoint inside it, so a caller need not test. */
 int rad_ckpt_snap(RadCtx* c, rad_kvgroup group, int layer);
+
+/* Several checkpoints inside one step (rad_arch_ckpt_cuts above 1): how many this step carries,
+ * 0 on every other step, with `*rows` (when not null) pointed at their rows, host, ascending, each
+ * in (0, n_tok). RadBatch::ckpt_cu holds the same rows on the card as {0, c_1, ..., c_n, n_tok}.
+ * Valid through the step's issue pass. A plugin that exports rad_arch_ckpt_cuts runs each
+ * stateful layer's recurrence over the pieces between the cuts -- the state handed on through the
+ * cache as between two chunks, a piece's context the position of its first row -- and calls
+ * rad_ckpt_snap_at(c, group, layer, k) after piece k, for every stateful group and layer it holds.
+ * Work that carries no state from row to row may run over the whole step, so a snapshot is the
+ * state this step has at that row; where a kernel rounds a row by the step's shape, that is not
+ * the bytes a step ending at the row would leave, which is why the core takes such checkpoints
+ * under --prefix-resume exact only when the operator names --checkpoint-inside on. Additive
+ * export; RAD_ABI_VERSION does not move. */
+int rad_ckpt_cuts(RadCtx* c, const int32_t** rows);
+/* rad_ckpt_snap for the step's checkpoint `k` (0-based, as rad_ckpt_cuts orders them): layer
+ * `layer`'s state of group `group` into the stage's slot for that checkpoint. A no-op returning
+ * RAD_OK on a step with no checkpoint inside it; a `k` the step does not carry fails the step.
+ * rad_ckpt_snap is rad_ckpt_snap_at(..., 0). Additive export; RAD_ABI_VERSION does not move. */
+int rad_ckpt_snap_at(RadCtx* c, rad_kvgroup group, int layer, int k);
 
 /* ================================================================== run-phase queries */
 const RadBatch* rad_batch(RadCtx* c);

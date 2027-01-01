@@ -347,6 +347,75 @@ TEST(mistrallarge5_expert_split_splits_experts_and_rejects_invalid_lists) {
     }
 }
 
+/* Checkpoints inside a prefill step (--checkpoint-inside, rad_ckpt_cuts): with the batch's cuts
+ * every GDP mixer runs its convolution and recurrence once a piece (ple_conv, gdp_chunk) and
+ * snapshots both its caches after every piece but the last, checkpoint k after piece k, so the
+ * snapshots come out in order behind the pieces that make them; the step stays lint-clean. A step
+ * without cuts runs each op once and snapshots nothing, and a cut in a step of two sequences, which
+ * the core never plans, fails the step by name rather than run with snapshots missing. */
+TEST(mistrallarge5_takes_checkpoints_inside_a_prefill_step) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    mistrallarge5::Shape s9;
+    REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+    const int n_gdp = (int)s9.n_gdp;
+    REQUIRE(n_gdp > 0);
+    {
+        auto k = kit(b, {}, { 64 }, 128);
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "gdp_chunk"), n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), n_gdp);
+        CHECK(v[0]->snaps.empty());
+    }
+    {
+        auto k = kit(b, {}, { 64 }, 128);
+        int32_t cu[5] = { 0, 16, 32, 48, 64 };
+        k->b.ckpt_cut = 16;
+        k->b.ckpt_cu = cu;
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "gdp_chunk"), 4 * n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), 4 * n_gdp);
+        const auto& sn = v[0]->snaps;
+        REQUIRE_EQ(sn.size(), (size_t)(2 * 3 * n_gdp));
+        int out_of_order = 0;
+        for (size_t i = 0; i < sn.size(); ++i) {
+            /* Per layer: state then conv for k = 0, 1, 2. */
+            const int want_k = (int)(i / 2) % 3;
+            out_of_order += sn[i].k != want_k;
+            out_of_order += i > 0 && sn[i].at < sn[i - 1].at;
+            /* Both of a pair name the same layer, and snapshot k sits after k + 1 pieces of that
+             * layer's recurrence were issued. */
+            if (i % 2 == 1) out_of_order += sn[i].layer != sn[i - 1].layer;
+        }
+        CHECK_EQ(out_of_order, 0);
+        /* The first snapshot follows the first layer's first piece: one ple_conv and one
+         * gdp_chunk before it, not the whole step's. */
+        size_t conv_before = 0, chunk_before = 0;
+        for (size_t i = 0; i < sn[0].at && i < v[0]->issues.size(); ++i) {
+            const std::string& op = is[i];
+            conv_before += op == "ple_conv";
+            chunk_before += op == "gdp_chunk";
+        }
+        CHECK_EQ(conv_before, (size_t)1);
+        CHECK_EQ(chunk_before, (size_t)1);
+    }
+    {
+        auto k = kit(b, {}, { 32, 32 }, 128);
+        int32_t cu[3] = { 0, 16, 64 };
+        k->b.ckpt_cut = 16;
+        k->b.ckpt_cu = cu;
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK(v[0]->step_fail.find("checkpoint inside the step") != std::string::npos);
+    }
+}
+
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
  * index, a dense FFN's under the `-` index, every MoE tensor of a shortcut block under the MIXER's
  * index and nothing under the `E` index; the top-level embedding, readout, norm and untied head. */
@@ -700,6 +769,86 @@ TEST(mistrallarge5_streams_the_sdsa_core_bf16) {
     }
 }
 
+/* --kv-cache-dtype i6r / i4r on the SDSA core: the rotated caches (abi/rad_kv_i4r.h) are the
+ * core group's dtype at head_dim 256, 388 and 260 bytes a token and head, 26% and 50% short of
+ * the 528-byte FP8 row; the indexer stays the U8 132-byte group, the stores and attention carry
+ * the dtype's name, and the one-token streamed core (with and without the MTP head's shared
+ * group) keeps its row bytes. */
+TEST(mistrallarge5_declares_the_rotated_sdsa_core_caches) {
+    struct Case { uint32_t dt; const char* name; int64_t row; int64_t pct_smaller; };
+    const Case cases[] = {
+        { RAD_I6R, "i6r", rad_kv_row_elems(RAD_I6R, 256), 26 },
+        { RAD_I4R, "i4r", rad_kv_row_elems(RAD_I4R, 256), 50 },
+    };
+    auto find_core = [](const RadBuilder& b) -> const RecKV* {
+        for (const RecKV& k : b.kv_groups)
+            if (k.name.find("kv_sdsa_core") != std::string::npos) return &k;
+        return nullptr;
+    };
+    auto check_dtype_ops = [](const RadBuilder& b, const char* name) {
+        for (const RecOp& o : b.ops) {
+            if (o.op == "kv_store" || o.op == "kv_store_streamed" || o.op == "mqa_attn_sparse")
+                CHECK_EQ(pstr(&o, "kv_dtype"), std::string(name));
+        }
+    };
+    for (const Case& c : cases) {
+        CHECK_EQ(rad_kv_row_elems(c.dt, 256), c.row);
+        CHECK_EQ((528 - c.row) * 100 / 528, c.pct_smaller);
+        /* Resident: the trunk's core group and the indexer's separate cache. */
+        {
+            Chonk f;
+            f.kv.set("dsa.fp8_kv_cache", "0");
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.kv_dtype = c.dt;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const RecKV* core = find_core(b);
+            REQUIRE(core != nullptr);
+            CHECK_EQ(core->d.dtype, c.dt);
+            CHECK_EQ(core->d.head_dim, 256);
+            CHECK_EQ(core->d.n_head_kv, 1);
+            CHECK_EQ((int64_t)rad_kv_group_row_elems(&core->d), c.row);
+            CHECK_EQ(rad_kv_row_elems(c.dt, 256), c.row);
+            CHECK_EQ(count_ops(b, "kv_store_streamed"), 0);
+            CHECK_EQ(count_ops(b, "kv_resolve"), 0);
+            CHECK_EQ(count_ops(b, "kv_store"), 1);   /* the one SDSA layer of M-M*EMEM- */
+            check_dtype_ops(b, c.name);
+            int index = 0;
+            for (const RecKV& k : b.kv_groups) {
+                if (k.name.find("kv_sdsa_index") == std::string::npos) continue;
+                index++;
+                CHECK_EQ(k.d.dtype, RAD_U8);
+                CHECK_EQ(k.d.head_dim, 66);           /* 132 B: 128 E4M3 + one f32 scale */
+                CHECK_EQ((int64_t)rad_kv_group_row_elems(&k.d), 132);
+            }
+            CHECK_EQ(index, 1);
+        }
+        /* Streamed: one-token core pages, mirror + ring, the MTP head sharing the group. */
+        {
+            Chonk f;
+            f.kv.set("dsa.fp8_kv_cache", "0");
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.kv_dtype = c.dt;
+            ctx.kv_resident_blocks = 4096;
+            ctx.kv_host_tokens = 8192;
+            ctx.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_ops(b, "kv_store_streamed"), 2);
+            CHECK_EQ(count_ops(b, "kv_store"), 2);
+            CHECK_EQ(count_ops(b, "kv_resolve"), 2);
+            CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 2);
+            const RecKV* core = find_core(b);
+            REQUIRE(core != nullptr);
+            CHECK_EQ(core->d.dtype, c.dt);
+            CHECK_EQ((int64_t)rad_kv_group_row_elems(&core->d), c.row);
+            check_dtype_ops(b, c.name);
+        }
+    }
+}
+
 /* The MTP head at one, two and four ranks: a serial drafter of depth 3 around one more SDSA and
  * shortcut MoE at layer 9 (the cut's n_sub), its tensors under mtp_* and mtp_layers.0, its names
  * under the `mtp` scope; a trunk step of three sequences of 4 rows (a prefill chunk), the history
@@ -874,6 +1023,39 @@ TEST(mistrallarge5_declares_prompt_lookup_speculation) {
     auto ver = kit(b, std::vector<int>(3, 4), {});
     auto v = run_passes(b, mistrallarge5::step, { ver.get() }, 0, 1);
     CHECK_PASSES(b, v);
+}
+
+/* A coarse step reads the MTP head's 2-bit copy of the lm_head in its place; without a drafter
+ * there is none. */
+TEST(mistrallarge5_scores_the_vocabulary_with_the_draft_head) {
+    Chonk f;
+    for (int spec : { 3, 0 }) {
+        RadBuilder b;
+        native_encs(b);
+        const auto head = coarse_head_encs("draft_head.");
+        b.encs.insert(b.encs.begin(), head.begin(), head.end());
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = spec;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK_EQ(b.coarse_logits != 0, spec > 0);
+        if (!spec) continue;
+        CHECK_EQ(b.coarse_hidden, m.logit_input);
+        CHECK_EQ(b.coarse_exact, m.head);
+        for (int coarse : { 0, 1 }) {
+            auto k = kit(b, std::vector<int>(3, 1), {});
+            k->b.coarse_head = coarse;
+            auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+            int whole = 0, cheap = 0;
+            for (const RecIssue& is : v[0]->issues) {
+                whole += is.op == m.head_op;
+                cheap += is.op == m.chead.h.op_dlogits;
+            }
+            CHECK_EQ(whole, coarse ? 0 : 1);
+            CHECK_EQ(cheap, coarse);
+        }
+    }
 }
 
 /* The MTP head at depth 3: the verify window of 1 + 3 rows a sequence, three sequences, and a decode
@@ -1348,6 +1530,7 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
             b.encs.insert(b.encs.begin(), { p + w, iq8r });
     }
 
+    const auto encs = b.encs;
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 15;
     ctx.kv_dtype = RAD_F8E4M3;
@@ -1405,6 +1588,41 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
     CHECK_EQ(count_issued(v[2], "qkv_norm_rope_kv_store"), 4);
     CHECK_EQ(count_issued(v[2], "rope"), 0);
     CHECK_EQ(count_issued(v[2], "kv_store"), 1);
+
+    /* This container holds the MTP head too. `drafter: mtp` runs that head at its own depth and
+     * leaves the DFlash2 weights unread; auto and dflash2 are the build above. */
+    RadParam opt{};
+    opt.key = "drafter";
+    opt.kind = RAD_P_STR;
+    f.kv.m.options = &opt;
+    f.kv.m.n_options = 1;
+    for (const char* pick : { "auto", "dflash2", "mtp" }) {
+        const bool mtp = !std::strcmp(pick, "mtp");
+        opt.sval = pick;
+        RadArchProbe pp{};
+        REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pp), RAD_OK);
+        CHECK_EQ(pp.draft_depth, mtp ? 3 : 15);
+        CHECK_EQ(pp.draft_depth_fixed, mtp ? 0 : 1);
+        RadBuilder p;
+        p.encs = encs;
+        ctx.max_spec = mtp ? 3 : 15;
+        REQUIRE_EQ(mistrallarge5::declare(&p, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(p.drafter_name, std::string(mtp ? "mtp" : "dflash2"));
+        CHECK_EQ(mistrallarge5::models[0]->have_df, !mtp);
+        const std::set<std::string> src = sources(p);
+        CHECK_EQ(src.count("mtp_linear.weight"), (size_t)(mtp ? 1 : 0));
+    }
+    /* rad-convert's switch declares both, so both are written, and registers DFlash2 alone. */
+    opt.sval = "auto";
+    setenv("RADIANCE_ML5_BOTH_DRAFTERS", "1", 1);
+    RadBuilder both;
+    both.encs = encs;
+    ctx.max_spec = 15;
+    const int rc = mistrallarge5::declare(&both, f.meta(), &ctx);
+    unsetenv("RADIANCE_ML5_BOTH_DRAFTERS");
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(both.drafter_name, std::string("dflash2"));
+    CHECK_EQ(sources(both).count("mtp_linear.weight"), (size_t)1);
 }
 
 TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {

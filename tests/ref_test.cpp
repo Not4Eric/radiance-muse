@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1786,6 +1787,46 @@ TEST(gdp_lower_bound_clamps_step0_log_decay) {
     CHECK_EQ(run("gdp_update", bad), RAD_E_SHAPE);
 }
 
+/* A checkpoint inside a prefill step (--checkpoint-inside) runs gdp_chunk a piece at a time over
+ * the step's operands, the state handed on through the slot as between two chunks (has_init from
+ * the second piece on). Cut where the uncut run's 64-step blocks already end -- a multiple of 64
+ * tokens at householder 3 -- each piece repeats the uncut run's arithmetic, so the outputs and the
+ * final state are the same bits. Cut elsewhere the blocks restart at the cut: still the recurrence,
+ * to rounding, but not the uncut run's bits. */
+TEST(gdp_chunk_in_pieces_cut_at_block_edges_is_the_uncut_run) {
+    static const GdpCase c = { 114756777ull, 2, 16, 8, 3, 1, { 200 }, { 1 } };
+    const float al[] = { 0.5f, -1.0f }, db[] = { 0.25f, -0.75f };
+    GdpIn whole(c, al, db);
+    {
+        A x = whole.args("gdp_chunk", whole.q, whole.k, whole.v, whole.a, whole.b, 64);
+        REQUIRE_EQ(run("gdp_chunk", x), RAD_OK);
+    }
+    const int64_t no = whole.tok * c.H * c.Dv, ns = (int64_t)c.H * c.Dv * c.Dk;
+    auto in_pieces = [&](std::initializer_list<int32_t> rows) {
+        auto in = std::make_unique<GdpIn>(c, al, db);
+        const std::vector<int32_t> r(rows);
+        for (size_t p = 0; p + 1 < r.size(); ++p) {
+            st_int(RAD_I32, in->cu.t.data, 0, r[p]);
+            st_int(RAD_I32, in->cu.t.data, 1, r[p + 1]);
+            st_int(RAD_I32, in->init.t.data, 0, p == 0 ? c.init[0] : 1);
+            A x = in->args("gdp_chunk", in->q, in->k, in->v, in->a, in->b, 64);
+            CHECK_EQ(run("gdp_chunk", x), RAD_OK);   /* REQUIRE returns, and this lambda returns `in` */
+        }
+        return in;
+    };
+    const auto edges = in_pieces({ 0, 64, 128, 200 });
+    CHECK(std::memcmp(edges->o.mem.data(), whole.o.mem.data(), (size_t)no * 4) == 0);
+    CHECK(std::memcmp(edges->state.mem.data(), whole.state.mem.data(), (size_t)ns * 4) == 0);
+
+    const auto off = in_pieces({ 0, 100, 200 });
+    const double eo = gdp_err(off->o, (const float*)whole.o.mem.data(), no);
+    const double es = gdp_err(off->state, (const float*)whole.state.mem.data(), ns);
+    std::printf("  cut at 100 (not a block edge): o err %.3g, state err %.3g vs the uncut run\n", eo,
+                es);
+    CHECK(eo < 2e-6);
+    CHECK(es < 2e-6);
+}
+
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read
  * column views of both with their own row pitch, and must agree with the packed operands. */
 TEST(gdp_reads_column_views_of_fused_rows) {
@@ -3409,7 +3450,7 @@ TEST(op_vocabulary) {
         "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_relu2_fp8",
         "moe_gemm_q_sparse6", "moe_gather",
         "row_topk",
-        "row_topk_merge", "pair_argmax", "logit_rerank",
+        "row_topk_merge", "pair_argmax", "logit_rerank", "logits_refine",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
@@ -15180,6 +15221,60 @@ TEST(logit_rerank_rescores_sorts_and_pads) {
     CHECK_EQ(ix2.iat(1), -1LL);
 }
 
+/* logits_refine takes the best columns of each of eight slices by the coarse score, writes their
+ * exact logits and leaves the rest at -infinity. Column i is in slice (i / 64) % 8. */
+TEST(logits_refine_scores_each_slices_best_columns_exactly) {
+    constexpr int NV = 1024, R = 16;
+    T x(RAD_F32, {2, 2});
+    x.f({1, 0, 2, 0});
+    T head(RAD_F32, {NV, 2}), co(RAD_F32, {2, NV});
+    for (int i = 0; i < NV; ++i) {
+        head.set(2 * i, 0.5f * (float)i);           /* exact logits i / 2 and i */
+        head.set(2 * i + 1, 7.0f);                  /* meets a zero of x */
+        co.set(i, -100.0f);
+        co.set(NV + i, -100.0f);
+    }
+    /* Row 0. Slice 0 (0..63 and 512..575): a tie for its second place goes to the lower id. Slice 1
+     * has one column above the rest, so its other place is a tie of all the rest: the lowest id.
+     * A NaN is never chosen. */
+    co.set(530, 9.0f); co.set(20, 8.0f); co.set(515, 8.0f); co.set(30, NAN);
+    co.set(600, 5.0f);
+    /* Row 1 may only take 3, 70 and 1000 (slices 0, 1 and 7), however low they score. */
+    co.set(NV + 3, -200.0f); co.set(NV + 4, 50.0f);
+    T bm(RAD_U32, {1, NV / 32});
+    std::vector<int64_t> words(NV / 32, 0);
+    words[0] = 1 << 3; words[2] = 1 << (70 - 64); words[31] = 1 << (1000 - 992);
+    bm.n(words);
+    SP sp(2);
+    sp[0].mask_row = -1;
+    sp[1].mask_row = 0; sp[1].flags = RAD_SP_MASK;
+    T id(RAD_I32, {2, R}), lg(RAD_F32, {2, NV});
+    CHECK_OK(run("logits_refine", A().t(x).t(head).t(co).t(sp.operand()).t(bm).t(id).t(lg)
+          .i("M", 2).i("R", R).i("n_vocab", NV).i("n_embd", 2).s("dtype", "f32")));
+    CHECK_EQ(id.iat(0), 20LL);   CHECK_EQ(id.iat(1), 530LL);
+    CHECK_EQ(id.iat(2), 64LL);   CHECK_EQ(id.iat(3), 600LL);
+    for (int s = 2; s < 8; ++s) {
+        CHECK_EQ(id.iat(2 * s), 64LL * s);
+        CHECK_EQ(id.iat(2 * s + 1), 64LL * s + 1);
+    }
+    int finite[2] = { 0, 0 };
+    for (int m = 0; m < 2; ++m)
+        for (int i = 0; i < NV; ++i) finite[m] += lg.at(m * NV + i) != -INFINITY;
+    CHECK_EQ(finite[0], R);
+    CHECK_EQ(lg.at(530), 265.0f); CHECK_EQ(lg.at(20), 10.0f); CHECK_EQ(lg.at(600), 300.0f);
+    CHECK(lg.at(515) == -INFINITY);
+    CHECK_EQ(finite[1], 3);
+    CHECK_EQ(lg.at(NV + 3), 3.0f); CHECK_EQ(lg.at(NV + 70), 70.0f); CHECK_EQ(lg.at(NV + 1000), 1000.0f);
+    CHECK_EQ(id.iat(R), 3LL);      CHECK_EQ(id.iat(R + 1), -1LL);
+    CHECK_EQ(id.iat(R + 2), 70LL); CHECK_EQ(id.iat(R + 14), 1000LL);
+
+    /* The softcap is logit_softcap's; without a mask plane every column may be taken. */
+    CHECK_OK(run("logits_refine", A().t(x).t(head).t(co).tnull().tnull().t(id).t(lg)
+          .i("M", 2).i("R", R).i("n_vocab", NV).i("n_embd", 2).d("cap", 30.0).s("dtype", "f32")));
+    CHECK_NEAR(lg.at(20), 30.0f * std::tanh(10.0f / 30.0f), 1e-5);
+    CHECK(lg.at(NV + 4) != -INFINITY);
+}
+
 /* dflash_select's walk scores each step's candidates against the previous step's pick, not the
  * anchor: here step 1 picks token 0 after step 0 picked 1, where the anchor would pick 3. */
 TEST(dflash_select_walks_from_its_own_previous_pick) {
@@ -16057,6 +16152,8 @@ std::vector<Geo> geometries() {
         G("pair_argmax", "M", 3, a.i("M", R).i("n", 4).s("dtype", "f32")),
         G("logit_rerank", "M", 3, a.i("M", R).i("R", 4).i("n_vocab", 20).i("n_embd", 8)
                                   .s("dtype", "f32")),
+        G("logits_refine", "M", 3, a.i("M", R).i("R", 16).i("n_vocab", 640).i("n_embd", 8)
+                                   .d("cap", 30.0).s("dtype", "bf16")),
         G("gdn_conv_prep", "M", 6, a.i("M", R).i("head_k", 8).i("head_v", 8).i("chunk", 4)
                                    .i("conv_width", 4).i("n_head_k", 1).i("n_head_v", 2)
                                    .i("n_seq", 2)),

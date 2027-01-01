@@ -248,10 +248,33 @@ static void check_chain_marks(RadStream s, unsigned n, int infer_mode) {
 TEST(a_prefetch_stream_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
     if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
     RadStream xs = nullptr;
-    if (rad_xp_stream_create(&xs) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
+    Stream beside;
+    if (rad_xp_stream_create(&xs, beside.s) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
     check_chain_marks(xs, 3 * 4096 + 517, 1);
     rad_dev_chain_infer(0);
     rad_stream_destroy(xs);
+}
+
+/* Two busy queues on one CP pipe delay each other's starts, so the prefetch stream takes the kept
+ * queue of the pipe the compute stream is not on, whichever that is. */
+TEST(a_prefetch_stream_takes_the_pipe_the_compute_stream_is_not_on) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
+    if (!rad_xp_supported(0)) SKIP("no prefetch stream on this device");
+    for (int parity = 0; parity < 2; ++parity) {
+        RadStream compute = nullptr, prefetch = nullptr;
+        {
+            Stream kept[4];     /* two queues of each parity, so neither runs out below */
+            int odd = 0;
+            for (const Stream& k : kept) odd += rad::aql::queue_parity(k.s);
+            REQUIRE_EQ(odd, 2);
+        }
+        REQUIRE_OK(rad_stream_create(&compute, parity));
+        CHECK_EQ(rad::aql::queue_parity(compute), parity);
+        REQUIRE_OK(rad_xp_stream_create(&prefetch, compute));
+        CHECK_EQ(rad::aql::queue_parity(prefetch), 1 - parity);
+        rad_stream_destroy(prefetch);
+        rad_stream_destroy(compute);
+    }
 }
 
 TEST(a_chained_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
@@ -611,6 +634,47 @@ TEST(memcpy_list_async_survives_its_ring_wrapping) {
     for (int64_t at = 0; at < total; at += each)
         bad += std::memcmp(back + at, src + (total - each - at), (size_t)each) != 0;
     CHECK_EQ(bad, (int64_t)0);
+}
+
+/* One list whose packets outgrow the DMA ring. The engine reads a list only once it is kicked, so
+ * this one must be handed over in parts: written whole, it would wait for room for ever. Both
+ * calls, and yielding too, whose checks take room of their own once a collective held the link. */
+TEST(memcpy_list_longer_than_its_ring_is_handed_over_in_parts) {
+    const int per = 90000;                    /* 28 bytes of packet each: 2.4 rings */
+    const int64_t each = 64, total = (int64_t)per * each;
+    Stream st;
+    DevBuf<uint8_t> src(total, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dev(total, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> back(total, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dev && back);
+    CHECK_OK(rad_link_hold(st.s, 1));
+    CHECK_OK(rad_link_hold(st.s, 0));
+    std::vector<RadCopySeg> segs((size_t)per);
+    for (int i = 0; i < per; ++i)
+        segs[(size_t)i] = RadCopySeg{src + (total - each - i * each), dev + i * each, each};   /* mirrored */
+    RadEvent ready = nullptr, done = nullptr;
+    CHECK_OK(rad_event_create_as(&ready, 0));
+    CHECK_OK(rad_event_create_as(&done, 0));
+    for (int k = 0; k < 4; ++k) {
+        fill(src, total, 0x5150u + (unsigned)k);
+        CHECK_OK(rad_memset_async(dev, 0, total, st.s));
+        const unsigned flags = k & 1 ? RAD_COPY_YIELD : 0;
+        if (k < 2) {
+            CHECK_OK(rad_memcpy_list_async(segs.data(), per, flags, st.s));
+        } else {
+            CHECK_OK(rad_event_record(ready, st.s));
+            CHECK_OK(rad_memcpy_list_event(segs.data(), per, flags, &ready, 1, &done, 1, st.s));
+            CHECK_OK(rad_event_wait(st.s, done));
+        }
+        CHECK_OK(rad_memcpy_async(back, dev, total, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        int64_t bad = 0;
+        for (int64_t at = 0; at < total; at += each)
+            bad += std::memcmp(back + at, src + (total - each - at), (size_t)each) != 0;
+        CHECK_EQ(bad, (int64_t)0);
+    }
+    rad_event_destroy(ready);
+    rad_event_destroy(done);
 }
 
 /* List copies are coherent with the L2 both ways. A buffer small enough to stay in L2 is read by a

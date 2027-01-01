@@ -15,7 +15,8 @@
  * declared; any trunk linear may stay plain bf16 beside them (a measured mix). IQ8R uses a
  * 256-column scale group; computed-trellis IQR (including IQ4R-V4) uses 128. Both reuse LinearQ's
  * encoding-aware IQR views and GEMMs. The two centered pre-norms produce rotated int8 pairs, the
- * gated product produces the down-projection pair, and o_proj quantises its gated attention input.
+ * gated product produces the down-projection pair, and a rotated o_proj takes its gated
+ * attention input from gate_had_quant_i8g where that op resolves, else quantises it itself.
  * q, gate, k and v share one pair. Every rotated trunk linear must use the same family at the same
  * group, and every other one must be plain bf16 (it rides gemm_nt over the bf16 row the producer
  * writes beside the codes); any other mix fails at declaration with the offending name.
@@ -47,6 +48,28 @@ using namespace rad::arch;
 static bool muse_draft_is_dflash2(const RadModelMeta* meta) {
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     return da && std::strstr(da, "DFlash2");
+}
+
+static bool muse_tree_requested() {
+    const char* flag = std::getenv("GLIMMER_RAD_TREE");
+    return flag && std::strcmp(flag, "1") == 0;
+}
+
+/* Single-rank sandwich-norm fusion, on unless explicitly disabled for an A/B. */
+static bool muse_fuse_norm() {
+    const char* flag = std::getenv("RADIANCE_GLIMMER_FUSE_NORM");
+    return !(flag && std::strcmp(flag, "0") == 0);
+}
+
+/* Fused decode/tree attention + output gate + Hadamard/int8 quantisation, on unless explicitly
+ * disabled for an A/B (RADIANCE_GLIMMER_FUSE_GHQ=0). */
+static bool muse_fuse_ghq() {
+    const char* flag = std::getenv("RADIANCE_GLIMMER_FUSE_GHQ");
+    return !(flag && std::strcmp(flag, "0") == 0);
+}
+
+static bool muse_tree_drafter(const RadModelMeta* meta) {
+    return muse_draft_is_dflash2(meta) && rad_meta_geti(meta, "draft.dflash_config.block_size", 0) == 16;
 }
 
 /* The family's shape, as the bf16 plugin states it: 52 layers, hidden 6656, ffn 19968, vocab
@@ -130,6 +153,47 @@ struct MuseJunction {
     }
 };
 
+/* Single-rank sandwich norm junction (postnorm_add_rmsnorm_had_quant_i8g): a branch's post-norm,
+ * the residual add it feeds and the next pre-norm's Hadamard/int8 quantisation, in one kernel.
+ * The branch delta is `x` (read-only); the residual `res` (b_x) is read and written; `out` is the
+ * next norm's unrotated bf16 output when a plain bf16 linear reads it, else RAD_NONE. */
+struct MuseLocalJunction {
+    rad_op     op = 0;
+    int64_t    hi = 0;
+    rad_buf    x = 0, res = 0, q8 = 0, s8 = 0, out = 0;
+    rad_weight w = 0, wp = 0;
+
+    int declare(RadBuilder* b, const Geom& g, double post_eps, rad_buf x_, rad_buf res_,
+                rad_weight w_, rad_weight wp_, rad_buf out_, const ActQ& into, int64_t max_rows,
+                int64_t group) {
+        x = x_; res = res_; w = w_; wp = wp_; out = out_;
+        q8 = into.q8; s8 = into.s8;
+        if (!x || !res || !w || !wp || !q8 || !s8 || max_rows < 1) return RAD_OK;
+        const int64_t band = std::min<int64_t>(g.max_tok, max_rows);
+        if (!rad_op_declared(b, "postnorm_add_rmsnorm_had_quant_i8g")) return RAD_OK;
+        const RadParam p[] = {
+            RAD_RANGE("M", 1, band), RAD_INT("n", g.n_embd),
+            RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
+            RAD_INT("group", group), RAD_STR("dtype", g.dtype), RAD_F64("wadd", 1.0),
+        };
+        const rad_weight ws[2] = { w, wp };
+        op = rad_decl_op(b, "postnorm_add_rmsnorm_had_quant_i8g", p,
+                         (int)(sizeof p / sizeof p[0]), ws, 2);
+        if (!op) return RAD_OK;
+        const rad_buf rd[2] = { x, res };
+        rad_buf wr[4] = { res, q8, s8, out };
+        rad_op_reads (b, op, rd, 2);
+        rad_op_writes(b, op, wr, out ? 4 : 3);
+        hi = band;
+        return RAD_OK;
+    }
+    bool fits(int64_t T) const { return op && T >= 1 && T <= hi; }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, op, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T), brows(s8, T),
+                    out ? brows(out, T) : RAD_NONE, RAD_W(wp));
+    }
+};
+
 /* One trunk layer. The rope ops exist only where layer_rope_theta says so; the branch is fixed
  * per layer by the model. */
 struct Layer {
@@ -148,6 +212,7 @@ struct Layer {
     NormQuant nq_attn, nq_ffn;
     GateQuant gq_ffn;
     MuseJunction j_am, j_ma;
+    MuseLocalJunction j_attn, j_ffn;
     /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
      * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
      * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
@@ -158,7 +223,15 @@ struct Layer {
     uint8_t premap = 0;
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
-    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_attn_tree = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    /* gate_had_quant_i8g over sigmoid(gate)*attn into m.a_attn's int8 pair, for a rotated
+     * o_proj only; 0 where the op does not resolve, and the BF16 gate below runs instead. */
+    rad_op op_gate_hq = 0;
+    /* The same gate and quantiser inside the split-KV merge (attn_paged_gate_had_quant) for
+     * decode and tree verify (attn_paged_tree_gate_had_quant); probe-only, so a library without
+     * them keeps the unfused pair. fuse_ghq_qmax bounds the query length the decode row serves. */
+    rad_op op_attn_ghq = 0, op_attn_tree_ghq = 0;
+    int64_t fuse_ghq_qmax = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -188,12 +261,14 @@ struct Model {
      * at group 128. Every other trunk linear is the same family at the same group or plain bf16. */
     bool   rotated_i8 = false, iq8r = false, iqr_v4 = false;
     bool   fuse_junc = false;
+    bool   fuse_local = false;
     int64_t rot_group = RAD_SCALE_GROUP;
     ActQ a_h{}, a_attn{}, a_ffn{};
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_embed_norm = 0;
     rad_op op_final_norm = 0, op_gather = 0, op_logits = 0, op_cap = 0;
+    CoarseHead chead{};
 
     /* ---- media (arch/museglimmer/rad_block_museglimmer_vision.h): the vision tower and the scatter of
      * its rows, declared only when the container carries a tower and the deployment asked for
@@ -205,6 +280,7 @@ struct Model {
 
     /* ---- Meta's DFlash or incoai's DFlash2, selected by draft.architectures. */
     bool        have_df = false, have_df2 = false;
+    bool        tree = false;
     MuseDflash  df{};
     MuseDflash::Wire dfw{};
     Dflash2     df2{};
@@ -222,13 +298,16 @@ struct Model {
 /* Declare runs once per rank of an instance, on the rank's own thread (spec §1, §9); every
  * instance's state is its slot's (rad_build_slot / rad_slot). */
 static Model g_model[MAX_SLOTS];
+/* A sizing declare (RadBuildCtx::shape_probe) runs after the real one and must leave the step
+ * function's state alone; it declares into this slot instead. */
+static thread_local Model probe_model;
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
-    Model& m = g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
@@ -342,22 +421,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t kv_dim = g.kv_dim();
 
     /* ---- two KV groups (spec §7.2): the sliding layers' pool recycles blocks below the window,
-     * the full layers' does not. A group with no bound layers is a declare error. */
-    const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+     * the full layers' does not. A group with no bound layers is a declare error.
+     *
+     * The rotated caches (i4r, i6r) belong to the full-attention group only: the sliding group's
+     * bounded ring keeps int8 (near-lossless, no extra kernel churn), and the rotated rows serve
+     * the long full context. */
+    const uint32_t kvdt_full = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+    const bool     rot_kv    = kvdt_full == RAD_I4R || kvdt_full == RAD_I6R;
+    const uint32_t kvdt_win  = rot_kv ? (uint32_t)RAD_I8 : kvdt_full;
+    const char* const full_dt = rad_dtype_name(kvdt_full);
+    const char* const win_dt  = rad_dtype_name(kvdt_win);
     RadKVGroupDecl sd{};
     sd.kind      = RAD_KV_WINDOW;
-    sd.dtype     = kvdt;
+    sd.dtype     = kvdt_win;
     sd.window    = m.window;
     sd.n_head_kv = g.n_head_kv;
     sd.head_dim  = g.head_dim;
     m.kv_win = rad_decl_kv_group(b, nm.f("kv_sliding"), &sd);
     RadKVGroupDecl gd{};
     gd.kind      = RAD_KV_FULL;
-    gd.dtype     = kvdt;
+    gd.dtype     = kvdt_full;
     gd.n_head_kv = g.n_head_kv;
     gd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_full"), &gd);
-    g.kv_dtype = rad_dtype_name(kvdt);
+    g.kv_dtype = full_dt;
     if (m.kv_win == 0 || m.kv_full == 0) {
         fprintf(stderr, "radiance: museglimmer: a KV group failed to declare\n");
         return RAD_E_INVAL;
@@ -428,6 +515,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
 
+    /* tree_pays asks the core for a parent plane. Never silently run a chain
+     * after an explicit request, even if just one attention class is absent. */
+    m.tree = muse_tree_requested();
+    if (m.tree) {
+        if (!muse_tree_drafter(meta) || !ctx->draft_tree || !rad_ctx_draft_head(ctx) ||
+                ctx->max_spec != 15 || ctx->draft_coupling || g.max_tok < 16 ||
+                g.world != 1 || g.max_seqs < 1 || !m.iqr_v4 || g.head_dim != 128 ||
+                g.gqa() != 16 ||
+                (kvdt_full != RAD_I8 && kvdt_full != RAD_I4R && kvdt_full != RAD_I6R) ||
+                m.window != 2048) {
+            fprintf(stderr, "Glimmer DFlash2 tree requires a 16-row DFlash2 block, depth 15, no coupling, "
+                            "TP1 and IQR-V4 with h128/gqa16, i8/i4r/i6r KV and window 2048\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!rad_op_declared(b, "attn_paged_tree") || !rad_op_declared(b, "dflash_tree")) {
+            fprintf(stderr, "Glimmer DFlash2 tree requires attn_paged_tree and dflash_tree\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
     /* ---- activation buffers, sized at max_tok and shared by every layer; liveness over the
      * declared read and write sets fits them in one arena (spec §3.1). */
     m.b_x    = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -440,8 +547,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
-     * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
-     * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
+     * can fuse normalization and quantisation; the gated product can fuse its quantiser. A rotated
+     * o_proj fuses sigmoid(gate)*attn and its quantiser into gate_had_quant_i8g (flat over
+     * [T, q_dim] at `rot_group`, which for IQ8R's 256 splits each group into two 128-wide
+     * rotations as had_quant_act_i8g does); where it does not resolve, the BF16 gate/multiply
+     * runs and o_proj quantises that product itself. `a_attn.q8_fed` stays false: the fed pair is
+     * a per-layer copy handed only to a rotated o_proj whose gate_had_quant_i8g resolved. */
     if (m.rotated_i8) {
         m.a_h.x = m.b_h;
         RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, m.rot_group));
@@ -468,6 +579,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)g.n_layer);
             return RAD_E_INVAL;
         }
+    }
+    if (m.tree && m.taps.n <= 0) {
+        fprintf(stderr, "Glimmer DFlash2 tree requires trunk taps\n");
+        return RAD_E_UNSUPPORTED;
     }
 
 
@@ -602,6 +717,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             for (int i = 0; i < 7; ++i) n_plain += !(lay.rot & (1u << i));
         const bool   glob = lay.full;
         rad_kvgroup  kg   = glob ? m.kv_full : m.kv_win;
+        const char* const kv_dt = glob ? full_dt : win_dt;
         const Geom&  gr   = lay.rope ? m.g_rope : m.g;
 
         /* -- weights. Shapes are [out, in]; gemm_nt reads B transposed. The linears are declared
@@ -710,7 +826,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
                 RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
                 RAD_STR("dtype", g.dtype), RAD_INT("block_size", RAD_KV_BLOCK),
-                RAD_STR("kv_dtype", g.kv_dtype),
+                RAD_STR("kv_dtype", kv_dt),
             };
             const Geom& qg = lay.rope ? gr : g;
             lay.op_qkv_store = decl_rotary(b, qg, "qkv_norm_rope_kv_store", qp,
@@ -742,8 +858,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
 
-        lay.op_attn = rw(b, rad_decl_op(b, "attn_paged",
-                             RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+        auto attention = [&](const char* name, int64_t hi) {
+            return rw(b, rad_decl_op(b, name,
+                             RAD_PARAMS(RAD_RANGE("q_len", 1, hi),
                                         RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
                                         RAD_INT("causal", 1),
                                         RAD_INT("window", glob ? 0 : m.window),
@@ -751,28 +868,87 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_INT("block_size", RAD_KV_BLOCK),
                                         RAD_INT("max_seqs", g.max_seqs),
                                         RAD_INT("max_ctx", g.max_ctx),
-                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt)),
                              RAD_NOWEIGHTS),
                          {m.b_q}, {m.b_attn});
+        };
+        lay.op_attn = attention("attn_paged", g.max_tok);
+        if (m.tree) {
+            lay.op_attn_tree = attention("attn_paged_tree", 16);
+            if (!lay.op_attn || !rad_op_resolved(b, lay.op_attn) ||
+                    !lay.op_attn_tree || !rad_op_resolved(b, lay.op_attn_tree) ||
+                    rad_kv_block_size(b, kg) != 16) {
+                fprintf(stderr, "Glimmer DFlash2 tree cannot bind layer %d (%s) at 16 rows\n",
+                        (int)l, glob ? "full" : "sliding");
+                return RAD_E_UNSUPPORTED;
+            }
+        }
 
         if (!lay.op_qkv_store)
             lay.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head_kv", g.n_head_kv),
                                           RAD_INT("block_size", rad_kv_block_size(b, kg)),
-                                          RAD_STR("kv_dtype", g.kv_dtype)),
+                                          RAD_STR("kv_dtype", kv_dt)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
+        /* out = attn * sigmoid(gate), quantised for a rotated o_proj in one pass
+         * (gate_had_quant_i8g, flat [T, q_dim] at rot_group: q_dim is a whole number of groups
+         * by the trunk check above, and the contiguous buffers read as [T, q_dim] rows). Only a
+         * rotated o_proj takes it, and only where the op resolves; every other layer keeps the
+         * BF16 gate below, and a rotated o_proj without it quantises the product itself. */
+        if ((lay.rot & kRotO) && m.rotated_i8 && !std::strcmp(g.dtype, "bf16") &&
+            q_dim % m.rot_group == 0 && rad_op_declared(b, "gate_had_quant_i8g"))
+            lay.op_gate_hq = rw(b, RAD_OP_OPT(b, "gate_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                             RAD_INT("group", m.rot_group),
+                                             RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                  RAD_NOWEIGHTS),
+                                 {m.b_gate, m.b_attn},
+                                 {m.a_attn.q8, m.a_attn.s8, m.b_attn});
+        /* Fused decode/tree attention + gate + Hadamard/int8 quantiser. The merge epilogue's
+         * scale group is one head (128 columns): at IQ8R's 256-wide group a scale spans two
+         * heads, so that trunk keeps gate_had_quant_i8g. */
+        if (lay.op_gate_hq && m.rot_group == RAD_SCALE_GROUP && muse_fuse_ghq()) {
+            auto decl_ghq = [&](const char* name, int64_t hi) -> rad_op {
+                return rw(b, RAD_OP_OPT(b, name,
+                               RAD_PARAMS(RAD_RANGE("q_len", 1, hi),
+                                          RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                          RAD_INT("causal", 1),
+                                          RAD_INT("window", glob ? 0 : m.window),
+                                          RAD_INT("n_head", g.n_head),
+                                          RAD_INT("block_size", RAD_KV_BLOCK),
+                                          RAD_INT("max_seqs", g.max_seqs),
+                                          RAD_INT("max_ctx", g.max_ctx),
+                                          RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt),
+                                          RAD_INT("group", m.rot_group),
+                                          RAD_STR("act", "sigmoid")),
+                               RAD_NOWEIGHTS),
+                          {m.b_q, m.b_gate}, {m.b_attn, m.a_attn.q8, m.a_attn.s8});
+            };
+            if (lay.op_attn && rad_op_declared(b, "attn_paged_gate_had_quant")) {
+                const int64_t hi = std::min<int64_t>(g.max_tok, 16);
+                lay.op_attn_ghq = decl_ghq("attn_paged_gate_had_quant", hi);
+                lay.fuse_ghq_qmax = lay.op_attn_ghq ? hi : 0;
+                if (!lay.op_attn_ghq && hi > 8) {
+                    lay.op_attn_ghq = decl_ghq("attn_paged_gate_had_quant", 8);
+                    lay.fuse_ghq_qmax = lay.op_attn_ghq ? 8 : 0;
+                }
+            }
+            if (m.tree && lay.op_attn_tree && rad_op_declared(b, "attn_paged_tree_gate_had_quant"))
+                lay.op_attn_tree_ghq = decl_ghq("attn_paged_tree_gate_had_quant",
+                                                std::min<int64_t>(g.max_tok, 16));
+        }
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
-        if (rad_op_declared(b, "act_mul")) {
+        if (!lay.op_gate_hq && rad_op_declared(b, "act_mul")) {
             lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
                                              RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
                                   RAD_NOWEIGHTS),
                                  {m.b_gate, m.b_attn}, {m.b_attn});
         }
-        if (!lay.op_gate_mul) {
+        if (!lay.op_gate_hq && !lay.op_gate_mul) {
             lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                            RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -785,11 +961,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             {m.b_attn, m.b_gate}, {m.b_attn});
         }
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        /* A rotated o_proj quantises its gated product into its int8 pair. */
-        if (lay.rot & kRotO)
+        /* A rotated o_proj reads the gated product's int8 pair: fed by gate_had_quant_i8g where
+         * that op resolved for this layer, otherwise its own quantiser over the BF16 product. */
+        if (lay.rot & kRotO) {
+            ActQ a_o = m.a_attn;
+            if (lay.op_gate_hq) a_o.q8_fed = a_o.q8_rot = true;
             RAD_ARCH_TRY(rot_linear(l, lay.ro, nm.f("blk.%d.attn_output", (int)l), {src_o},
-                                    g.n_embd, q_dim, RAD_SHARD_COL, m.a_attn, m.b_h, {}));
-        else
+                                    g.n_embd, q_dim, RAD_SHARD_COL, a_o, m.b_h, {}));
+        } else
             RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
                                       g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
 
@@ -935,6 +1114,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fuse_junc = ok && any;
     }
 
+    /* ---- single-rank sandwich norm junction (postnorm_add_rmsnorm_had_quant_i8g): post-norm +
+     * residual add + the next pre-norm's rotated int8 quantisation in one kernel, on each
+     * attn->FFN and FFN->next-attn transition. The update is written to b_x, so a drafter tap
+     * issued after the layer sees the same residual as before; layer 0's pre-attn norm, the last
+     * layer's output norm and the final norm stay unfused. RADIANCE_GLIMMER_FUSE_NORM=0 disables. */
+    if (m.rotated_i8 && m.a_h.q8_fed && g.world == 1 && !m.calib.on &&
+        !std::strcmp(g.dtype, "bf16") && g.n_embd <= 28672 && muse_fuse_norm() &&
+        rad_op_declared(b, "postnorm_add_rmsnorm_had_quant_i8g")) {
+        bool any = false;
+        for (size_t li = 0; li < m.layers.size(); ++li) {
+            Layer& lay = m.layers[li];
+            if (lay.nq_ffn.op) {
+                RAD_ARCH_TRY(lay.j_attn.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_fnorm,
+                                                lay.w_post, (rad_buf)0, m.a_h, g.max_tok,
+                                                m.rot_group));
+                if (lay.j_attn.op) any = true;
+            }
+            if (li + 1 < m.layers.size() && m.layers[li + 1].nq_attn.op) {
+                const Layer& nx = m.layers[li + 1];
+                const bool need_bf16 = (nx.rot & kRotIn) != kRotIn;
+                RAD_ARCH_TRY(lay.j_ffn.declare(b, g, m.post_eps, m.b_h, m.b_x, nx.w_norm,
+                                                lay.w_fpost, need_bf16 ? m.b_h : (rad_buf)0,
+                                                m.a_h, g.max_tok, m.rot_group));
+                if (lay.j_ffn.op) any = true;
+            }
+        }
+        m.fuse_local = any;
+    }
+
     /* ---- the head. The final norm is a plain RMSNorm (wadd 0) that also carries the logits'
      * pre-scale: its output feeds only the head, so mult here is logits * output_multiplier
      * exactly. */
@@ -1017,7 +1225,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.head_w       = m.w_lm_head;
             o.kv_repl_ok   = true;
             o.check_embd   = true;
-            o.short_block  = true;
+            o.short_block  = !m.tree;
+            if (m.tree) o.tree = &m.tree;
             o.allow_escale = true;
             o.allow_logits = true;
             /* Share the target logits kernel only for an identical, unsharded BF16 head.
@@ -1032,7 +1241,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.allow_couple = true;
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
+            if (o.tree && (!m.tree || !m.df2w.parents || !m.df2.op_sel ||
+                           !rad_op_resolved(b, m.df2.op_sel))) {
+                fprintf(stderr, "Glimmer DFlash2 tree could not bind the 15-node dflash_tree selector\n");
+                return RAD_E_UNSUPPORTED;
+            }
             m.have_df2 = true;
+            RAD_ARCH_TRY(m.chead.declare(b, meta, g, m.df2.dhead, nm.f("output.weight"),
+                                         nm.ckpt("lm_head.weight"), m.w_lm_head, m.b_hout,
+                                         m.op_cap ? m.softcap : 0.0f));
         } else {
             RAD_ARCH_TRY(declare_muse_dflash(&m.df, &m.dfw, &m.kv_draft, b, nm, meta, ctx, g,
                                              m.taps, (int)g.n_layer, m.w_tok, m.w_lm_head));
@@ -1045,6 +1262,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < g.n_layer; ++l) {
         nfull += full[(size_t)l];
         nrope += theta[(size_t)l] > 0.0f;
+    }
+    if (m.tree) {
+        if (nfull == 0 || nfull == g.n_layer) {
+            fprintf(stderr, "Glimmer DFlash2 tree requires both sliding and full attention layers\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        fprintf(stderr, "Glimmer DFlash2 tree: 15 nodes, block=16, dflash_tree + attn_paged_tree "
+                        "full=%lld sliding=%lld, window=2048, h128/gqa16 i8 (v2.13 port)\n",
+                (long long)nfull, (long long)(g.n_layer - nfull));
     }
     rad_note(b, "rank %d/%d: %lld layers (%lld full attention, %lld sliding over a %lld-token "
                 "window; %lld with rotary at theta %g), n_head=%lld n_head_kv=%lld head_dim=%lld "
@@ -1065,8 +1291,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     "are NoPE", (double)m.g_rope.theta);
     if (m.rotated_i8)
         rad_note(b, "%s trunk: gemm_nt_q i8a8h over 128-wide Hadamard codes, one activation scale "
-                    "per %lld K columns; the pre-norms %s, the gated product %s, o_proj quantises "
-                    "its own input; q, gate, k and v read one pair",
+                    "per %lld K columns; the pre-norms %s, the gated product %s; "
+                    "q, gate, k and v read one pair",
                  m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group,
                  m.a_h.q8_fed ? "write the codes (rmsnorm_had_quant_i8g)"
                               : "are plain (q and gate/up quantise)",
@@ -1105,6 +1331,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (batch->draft_pass > 0) m.df.step(c, batch);
         else                       m.df.context(c, batch);
+        return;
+    }
+
+    const int64_t D  = batch->n_seq_decode;
+    const int64_t DT = batch->n_tok_decode;
+    const bool tree_step = m.tree && batch->spec_parent && D > 0;
+    const int32_t qd = (batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0)
+                           ? batch->max_q_len_decode : batch->max_q_len;
+    if (tree_step && (DT < 1 || qd < 1 || qd > 16 || DT > D * 16)) {
+        rad_step_fail(c, "Glimmer DFlash2 tree requires 1..16 decode rows per sequence with parents");
         return;
     }
 
@@ -1164,15 +1400,61 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
                       kv_cache(kg, (int)li));
         }
-        /* The longest query length, not the token count, selects the attention band. */
-        RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
-                    brows(m.b_q, T), kv_cache(kg, (int)li),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                    praw(used, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        const int64_t pitch = kvb ? kvb->block_table_pitch : 0;
+        auto tree_rows = [&]() {
+            RAD_ISSUE_N(c, l.op_attn_tree, qd,
+                        brows(m.b_q, DT), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, D, pitch),
+                        praw(used, RAD_I32, D),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(m.b_attn, DT),
+                        praw(batch->spec_parent, RAD_I32, DT));
+        };
+        const bool tree_only = tree_step && D == batch->n_seq;
+        const bool tree_ghq = tree_only && l.op_attn_tree_ghq;
+        const bool dec_ghq = !tree_step && l.op_attn_ghq && batch->max_q_len <= l.fuse_ghq_qmax;
+        if (tree_only) {
+            if (tree_ghq)
+                RAD_ISSUE_N(c, l.op_attn_tree_ghq, qd,
+                            brows(m.b_q, DT), kv_cache(kg, (int)li),
+                            praw2(table, RAD_I32, D, pitch),
+                            praw(used, RAD_I32, D),
+                            RAD_NONE, RAD_NONE,
+                            praw(batch->cu_seqlens, RAD_I32, D + 1),
+                            brows(m.b_attn, DT),
+                            praw(batch->spec_parent, RAD_I32, DT),
+                            brows(m.b_gate, DT),
+                            brows(m.a_attn.q8, DT), brows(m.a_attn.s8, DT));
+            else
+                tree_rows();
+        } else {
+            /* The longest query length, not the token count, selects the attention band. */
+            if (dec_ghq)
+                RAD_ISSUE_N(c, l.op_attn_ghq, batch->max_q_len,
+                            brows(m.b_q, T), kv_cache(kg, (int)li),
+                            praw2(table, RAD_I32, batch->n_seq, pitch),
+                            praw(used, RAD_I32, batch->n_seq),
+                            RAD_NONE, RAD_NONE,
+                            praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                            brows(m.b_attn, T), brows(m.b_gate, T),
+                            brows(m.a_attn.q8, T), brows(m.a_attn.s8, T));
+            else
+                RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
+                            brows(m.b_q, T), kv_cache(kg, (int)li),
+                            praw2(table, RAD_I32, batch->n_seq, pitch),
+                            praw(used, RAD_I32, batch->n_seq),
+                            RAD_NONE, RAD_NONE,
+                            praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                            brows(m.b_attn, T));
+            if (tree_step) tree_rows();
+        }
+        if (tree_ghq || dec_ghq) {
+            /* gate and quantiser ran in the attention merge */
+        } else if (l.op_gate_hq) {
+            RAD_ISSUE_N(c, l.op_gate_hq, T, brows(m.b_gate, T), brows(m.b_attn, T),
+                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T), brows(m.b_attn, T));
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
@@ -1183,6 +1465,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else               l.lo.step(c, m.b_attn, m.b_h, T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
+        } else if (l.j_attn.fits(T)) {
+            l.j_attn.step(c, T);
         } else {
             if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
             RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
@@ -1202,6 +1486,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);
+            skip_attn_norm = true;
+        } else if (l.j_ffn.fits(T)) {
+            l.j_ffn.step(c, T);
             skip_attn_norm = true;
         } else {
             if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
@@ -1225,6 +1512,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_h, batch->n_tok),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
+        if (batch->coarse_head) {
+            m.chead.step(c, batch->n_out, m.b_hout);
+            return;
+        }
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
@@ -1238,6 +1529,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * row, so an automatic --mm-max-patches rounds to whole merged rows. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->shape_probe_ok = 1;
+    out->tree_pays = muse_tree_requested() && muse_tree_drafter(meta);
+    const char* chain = std::getenv("GLIMMER_RAD_CHAIN");
+    if (chain && !std::strcmp(chain, "1") && muse_tree_drafter(meta)) out->chain_pays = RAD_CHAIN_SPEC;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     if (MuseTower::present(meta)) out->enc_merge = 4;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
@@ -1263,6 +1558,11 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(museglimmer)
+static const RadOptionSpec kOptions[] = { RAD_ARCH_LM_HEAD_SCAN_OPTION };
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer, "0.1.0",

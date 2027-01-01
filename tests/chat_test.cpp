@@ -839,7 +839,9 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     /* What the server then sends: the word as the effort, the switch untouched. */
     auto render = [&](const char* word) {
         server::ChatRenderOptions opt;
-        if (word) server::apply_off_effort(off, word, /*replace=*/false, &opt);
+        if (word)
+            server::apply_off_effort(off, server::probe_off_switch(pt), word, /*replace=*/false,
+                                     &opt);
         CHECK(opt.enable_thinking);
         server::ChatRender r;
         std::string why;
@@ -850,6 +852,44 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     CHECK(render(nullptr).find("Thinking effort level: 0.9") != std::string::npos);
     CHECK(render("none").find("Thinking effort level: 0<") != std::string::npos);
     CHECK(render("minimal").find("Thinking effort level: 0.1") != std::string::npos);
+}
+
+/* The levels of Muse Glimmer's template, as it writes them: no word for "off", and
+ * enable_thinking is not read. RAD_TEST_GLIMMER_JINJA names the checkpoint's own to run instead. */
+static const char* kGlimmerLevelsJinja =
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+    "{%- set levels = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+    "{%- if reasoning_effort not in levels -%}"
+    "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}{%- endif -%}"
+    "{{- '<|start|>system<|message|>Reasoning strength: ' ~ levels[reasoning_effort] ~ '.' -}}"
+    "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ '<|message|>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}";
+
+TEST(none_is_the_lowest_level_of_a_template_without_an_off_word) {
+    const char* path = std::getenv("RAD_TEST_GLIMMER_JINJA");
+    const std::string src = path ? read_file(path) : std::string(kGlimmerLevelsJinja);
+    if (src.empty()) {
+        ::radtest::skip("no chat template at %s (named by RAD_TEST_GLIMMER_JINJA)", path);
+        return;
+    }
+    ChatTemplate t;
+    REQUIRE(t.load(src, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    CHECK(off.empty());
+    const server::OffSwitch sw = server::probe_off_switch(pt);
+    CHECK(!sw.read);
+    CHECK_EQ(sw.level, std::string("low"));
+    for (const char* word : { "", "none", "minimal", "off" }) {
+        server::ChatRenderOptions opt;
+        if (*word) server::apply_off_effort(off, sw, word, /*replace=*/false, &opt);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        CHECK(r.prompt.find(*word ? "Reasoning strength: 8." : "Reasoning strength: 512.") !=
+              std::string::npos);
+    }
 }
 
 TEST(no_shipped_template_takes_none_as_a_level) {
@@ -1326,6 +1366,124 @@ TEST(template_budgets_refuse_as_values_never_as_crashes) {
         "A{{ (((1))) }}{% if 1 %}{% if 1 %}B{% endif %}{% endif %}{{ range(10)|length }}"
         "{% if 0 %}x{% elif 0 %}y{% elif 1 %}C{% else %}z{% endif %}", true);
     CHECK(ok.find("A1B10C") != std::string::npos);
+}
+
+/* Clients send a tool result with the id of its call and no name: the OpenAI API has no name there,
+ * and the Anthropic one only tool_use_id. A template that prints the name then looks for it, and
+ * Muse Glimmer's walks the whole conversation for every result. Agents reach hundreds of calls; at
+ * about 400 that walk spent the step budget above and the request was refused. */
+static const char* const kFindsNames =
+    "{%- for message in messages -%}"
+    "{%- if message.role == 'tool' -%}"
+    "{%- set tname = message.get('name') -%}"
+    "{%- if not tname -%}"
+    "{%- set tcid = message.get('tool_call_id') -%}"
+    "{%- set tns = namespace(name=tcid if tcid else '') -%}"
+    "{%- for m in messages -%}{%- if m.get('tool_calls') -%}{%- for tc in m['tool_calls'] -%}"
+    "{%- if tc.id is defined and tc.id == tcid -%}{%- set tns.name = tc.function.name -%}{%- endif -%}"
+    "{%- endfor -%}{%- endif -%}{%- endfor -%}"
+    "{%- set tname = tns.name -%}"
+    "{%- endif -%}"
+    "<tool {{ tname }}>{{ message.content }}</tool>"
+    "{%- else -%}"
+    "<{{ message.role }}>{{ message.content }}"
+    "{%- for tc in message.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}";
+
+static void tool_turn(json* msgs, const std::string& id, const std::string& name) {
+    json call = { { "id", id }, { "type", "function" },
+                  { "function", { { "name", name }, { "arguments", "{}" } } } };
+    json calls = json::array();
+    calls.push_back(call);
+    msgs->push_back({ { "role", "assistant" }, { "content", "" }, { "tool_calls", calls } });
+    msgs->push_back({ { "role", "tool" }, { "tool_call_id", id }, { "content", "out" } });
+}
+
+static std::string rendered(const std::string& tmpl, const json& msgs) {
+    ChatTemplate t;
+    CHECK_OK(t.load(tmpl, "", ""));
+    ChatOptions opt;
+    opt.add_generation_prompt = false;
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json(), opt, &p));
+    return p.prompt;
+}
+
+TEST(a_long_agent_conversation_renders_when_the_template_looks_up_each_tool_name) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    std::string want = "<user>go";
+    for (int i = 0; i < 1500; ++i) {
+        const std::string name = i % 2 ? "read" : "bash";
+        tool_turn(&msgs, "call_" + std::to_string(i), name);
+        want += "<assistant><call " + name + "><tool " + name + ">out</tool>";
+    }
+    CHECK(rendered(kFindsNames, msgs) == want);
+}
+
+/* Only a name the template would have found itself is filled in. */
+TEST(a_tool_name_the_template_must_settle_is_left_to_it) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    /* One id, two tools: this template takes the last, for both results. */
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "read");
+    /* A result whose call is gone from the history: this template prints the id. */
+    msgs.push_back({ { "role", "tool" }, { "tool_call_id", "lost" }, { "content", "out" } });
+    /* A name the client did send stays, whatever the call was. */
+    tool_turn(&msgs, "call_9", "bash");
+    msgs[msgs.size() - 1]["name"] = "mine";
+    CHECK_EQ(rendered(kFindsNames, msgs),
+             std::string("<user>go<assistant><call bash><tool read>out</tool>"
+                         "<assistant><call read><tool read>out</tool><tool lost>out</tool>"
+                         "<assistant><call bash><tool mine>out</tool>"));
+}
+
+/* Inkling's template joins the names of every assistant call with the result's id, so a client that
+ * counts from zero every turn gets a name as often as the id was used. Which prompt that makes is
+ * the template's business, for one tool as for two, and for a call on another role's message. */
+TEST(a_call_id_used_twice_is_left_to_the_template) {
+    const std::string joins =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'tool' -%}"
+        "{%- set ns = namespace(name=m.get('name') or '') -%}"
+        "{%- if not ns.name -%}{%- for p in messages -%}{%- if p.role == 'assistant' -%}"
+        "{%- for tc in p.get('tool_calls') or [] -%}{%- if tc.id == m.get('tool_call_id') -%}"
+        "{%- set ns.name = ns.name ~ tc.function.name -%}{%- endif -%}{%- endfor -%}"
+        "{%- endif -%}{%- endfor -%}{%- endif -%}"
+        "<tool {{ ns.name }}>{{ m.content }}"
+        "{%- else -%}<{{ m.role }}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_1", "read");
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<assistant><call read><tool read>out"));
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(joins, msgs),
+             std::string("<user>go<assistant><call read><tool read>out"
+                         "<assistant><call bash><tool bashbash>out"
+                         "<assistant><call bash><tool bashbash>out"));
+    msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    msgs[1]["role"] = "user";
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<user><call bash><tool >out"));
+}
+
+TEST(a_template_that_prints_a_name_only_when_sent_one_is_given_none) {
+    const std::string tmpl =
+        "{%- for m in messages -%}<{{ m.role }}{% if m.get('name') %} name={{ m['name'] }}{% endif %}"
+        "{% if m.get('tool_call_id') %} id={{ m['tool_call_id'] }}{% endif %}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(tmpl, msgs), std::string("<user>go<assistant><call bash><tool id=call_0>out"));
 }
 
 TEST(an_empty_template_is_the_chatml_fallback_and_says_which_one_it_is) {
@@ -2116,3 +2274,51 @@ TEST(audit24_jinja_dos_crash_and_macro_guards) {
 }
 
 RAD_TEST_MAIN()
+
+/* ------------------------------------------------------------------ a template with the date */
+
+/* A template that writes the date at the head of the prompt, as Muse Glimmer's does: a
+ * conversation keeps the date of its first turn, or it would miss the prefix cache on a new day. */
+TEST(a_conversation_keeps_the_date_it_started_on) {
+    ChatTemplate t;
+    REQUIRE_EQ(t.load("{%- set d = day | default(strftime_now('%Y-%m-%d')) -%}"
+                      "[{{ d }}]{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}",
+                      "", ""), RAD_OK);
+    constexpr int64_t kDay = 24 * 3600, kNoon = 20000 * kDay + kDay / 2;   /* 2024-10-04 */
+    const auto date = [&](const json& messages, int64_t now, const char* day = nullptr) {
+        ChatOptions opt;
+        opt.now = now;
+        if (day) opt.template_kwargs["day"] = json(day).dump();
+        ChatPrompt out;
+        CHECK_EQ(t.apply(messages, json::array(), opt, &out), RAD_OK);
+        return out.prompt.substr(0, out.prompt.find(']') + 1);
+    };
+    const json sys = { { "role", "system" }, { "content", "s" } };
+    const auto first = [&](const char* text) {
+        return json::array({ sys, json{ { "role", "user" }, { "content", text } } });
+    };
+    const auto later = [&](const char* text) {
+        json m = first(text);
+        m.push_back({ { "role", "assistant" }, { "content", "a" } });
+        m.push_back({ { "role", "user" }, { "content", "more" } });
+        return m;
+    };
+    const std::string day0 = date(first("one"), kNoon);
+    CHECK_EQ(day0, "[2024-10-04]");
+    const std::string day1 = "[2024-10-05]", day2 = "[2024-10-06]";
+    const int64_t next = kNoon + kDay - 3600;
+
+    /* The next day: the running chat keeps its date, a new one and one not seen here do not. */
+    CHECK_EQ(date(later("one"), next), day0);
+    CHECK_EQ(date(first("two"), next), day1);
+    CHECK_EQ(date(later("three"), next), day1);
+    /* Kept from turn to turn, for as long as it is used. */
+    CHECK_EQ(date(later("one"), next + kDay - 3600), day0);
+    /* Not used for more than a day. */
+    CHECK_EQ(date(later("two"), next + kDay + 3600), day2);
+    /* The same first message again starts a chat of its own day. */
+    CHECK_EQ(date(first("one"), next + kDay), day2);
+    CHECK_EQ(date(later("one"), next + kDay), day2);
+    /* A date the request or the deployment gives is the one written. */
+    CHECK_EQ(date(later("one"), next + kDay, "never"), "[never]");
+}

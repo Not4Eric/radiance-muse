@@ -1,3 +1,4 @@
+/* Modified for the private Glimmer DFlash2 selector placement experiment, December 2026. */
 /* rad_core.h -- the data model shared between core components. Each component owns a header for
  * its own methods; this file owns the structs that cross a component boundary (weights, bands,
  * requests, config), so components cannot disagree about them.
@@ -419,6 +420,13 @@ public:
     RadBuildCtx  ctx{};
     RadModelMeta meta{};
 
+    /* Chosen together by Engine::plan, before budgeting. Zero leaves allocation unchanged.
+     * Handles are internal to the engine, never part of the plugin ABI. */
+    rad_weight glimmer_selector[2] = {};
+    bool glimmer_pinned(rad_weight h) const {
+        return h && (h == glimmer_selector[0] || h == glimmer_selector[1]);
+    }
+
     /* --control-vector-slots: hc_project's switch carries direction offsets, which the op oracle
      * cannot follow (Ctx::oracle_before). Set by the engine after declare. */
     bool cvec_slots = false;
@@ -431,6 +439,14 @@ public:
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;
     rad_weight score_table  = 0;
+    /* The coarse head (rad_declare_coarse_head): its scores, the hidden rows, the exact head and
+     * the softcap. `coarse_on` is set beside the sampler, when a kernel computes the candidates'
+     * logits and nothing in the deployment reads whole rows. */
+    rad_buf    coarse_logits = 0;
+    rad_buf    coarse_hidden = 0;
+    rad_weight coarse_exact  = 0;
+    float      coarse_cap    = 0.0f;
+    bool       coarse_on     = false;
     /* The step's pooled vectors (rad_declare_pooled): set only by an embedding program, which has
      * no logits buffer. */
     rad_buf pooled_buf = 0;
@@ -1241,10 +1257,13 @@ struct Config {
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
      * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * image, and its VRAM goes to the KV cache. Disk keeps them in the container: an encode reads
+     * them into one pinned buffer every rank reads, and releases it afterwards (`tower_disk_mib`
+     * is what that read needs, reported and never allocated at startup). */
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
+    int64_t        tower_disk_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
     /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
@@ -1335,6 +1354,33 @@ struct Config {
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
      * --prefix-resume is nearest; a KVManager planned without it (a test, a tool) carves none. */
     bool    ckpt_stage = false;
+    /* --checkpoint-inside auto|on|off: whether checkpoint-interval snapshots of a prefill alone in
+     * its step may lie inside its chunk, taken there by the plugin (rad_arch_ckpt_cuts), so the
+     * chunk is not split at every interval and --max-num-batched-tokens and the prefix-resume
+     * points are chosen apart. -1 auto: on under --prefix-resume nearest where the plugin serves it,
+     * off under exact (a resume inside a cold run's chunk recomputes its tokens in another
+     * partition, which no kernel promises to round alike). 1 on: under exact too, where the
+     * operator has shown the model's prefill partition-invariant (the exact grid becomes the
+     * interval). 0 off: every interval splits the chunk, as before. */
+    int     checkpoint_inside = -1;
+    /* Engine-internal, not a flag: the most checkpoints a prefill alone in its step carries inside
+     * it, 0 where none does (Engine::resolve_ckpt_inside, from --checkpoint-inside, the plugin and
+     * --max-num-batched-tokens over the interval). The scheduler plans by it and the checkpoint
+     * stage (KVManager::ckpt_stage) holds that many snapshots. */
+    int64_t ckpt_inside_cuts = 0;
+    /* How many checkpoints a prefill alone in its step takes inside its chunk under this
+     * configuration: ckpt_inside_cuts, but no more than the intervals --max-num-batched-tokens
+     * crosses (a chunk with more ends at the next one, Scheduler::plan_chunk), and at least one (a
+     * chunk of one interval still takes the prompt's tail snapshot inside its last chunk); 0 where
+     * none does. The checkpoint stage (KVManager::plan_groups) and the scheduler
+     * (ChunkGeometry::inside) size by the same count. */
+    int64_t ckpt_inside_count() const {
+        if (ckpt_inside_cuts <= 0 || checkpoint_interval <= 0 || prefill_span > 1 || !prefix_cache ||
+            checkpoint_slots == 0)
+            return 0;
+        const int64_t by_budget = max_tok / checkpoint_interval;
+        return by_budget < 1 ? 1 : by_budget < ckpt_inside_cuts ? by_budget : ckpt_inside_cuts;
+    }
     /* --prefix-resume exact|nearest.
      * - exact (the default): a prefix hit resumes only on the grid an idle server's cold prefill
      *   chunks the same prompt on (ChunkGeometry::grid), and a prompt's tail snapshot is taken
@@ -1345,6 +1391,11 @@ struct Config {
      *   at its last quantum boundary. Up to a chunk less is re-prefilled a turn, and a hit can
      *   differ from a cold run in the last bits (a near-tie in greedy text). */
     bool    prefix_exact = true;
+    /* --reply-snapshot: also snapshot the sliding window where a reply ends (Scheduler::
+     * close_request), so that a next turn that carries the reply resumes there rather than at the
+     * end of the prompt before it. Needs --prefix-resume nearest and a model whose slots hold a
+     * window and no linear state (Engine::reply_snapshot_open). */
+    bool    reply_snapshot = false;
     /* --checkpoint-draft-window: a block drafter's window KV group (a windowed DFlash/DSpark block,
      * such as Inkling 2's DFlash2) also rides in the checkpoint slots of a model WITH
      * linear state, so a prefix hit restores it instead of capping the hit for draft refill. Costs one
@@ -1479,9 +1530,10 @@ struct Config {
      * many rows. The chain goes on while the product of the rounds' statistic (stat 0: the largest
      * mass of each round's law, 1: the mass of the token it drew) stays >= draft_depth_stop; the
      * decision trails the chain by draft_depth_lag rounds (0 or 1; 1 hides the host's readback
-     * behind a running round), draft_depth_min rounds always run. Switches --draft-coupling on
-     * and needs a serial head's chain and --draft-window fixed. Lossless: the rule reads draft-side
-     * quantities only. Off by default: the fixed chain. */
+     * behind a running round), draft_depth_min rounds always run. Behind a one-sequence step that
+     * verified a lookup a serial head's chain is cut short (draft_depth_rounds). Switches
+     * --draft-coupling on and needs a serial head's chain and --draft-window fixed. Lossless: the
+     * rule reads draft-side quantities only. Off by default: the fixed chain. */
     bool        draft_depth_adaptive = false;
     int         draft_depth_max = 0;
     int         draft_depth_min = 1;
@@ -1764,6 +1816,10 @@ struct Config {
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;
+    /* --heat-decay F: per-step decay factor in [0, 1] for the dynamic expert placement heat engine
+     * (HeatParams::decay). 0.985 is the default (~46-step half-life); lower values adapt faster
+     * when speculative decoding packs several tokens into one step. */
+    float   heat_decay = 0.985f;
     /* --draft-expert-placement auto|host. `host` pins a draft head's (MTP/DSpark) routed experts
      * in the host pool before any strategy runs, read in place like a pooled expert, so they fit
      * beside a trunk that already fills the card. `auto` (the default) leaves them to the

@@ -87,6 +87,17 @@ struct R4DArgs {
     // (abi/rad_kv_i4r.h's ablation switch, RADIANCE_KV_I4R_ROTATE). The kernel rotates its query
     // where K is rotated and the merge un-rotates the output where V is. Zero elsewhere.
     int  i4r_rot;
+    // Host-visible sequence-slot bound (RadArgs::max_seqs), for persistent state sizing. 0 when
+    // unknown; the launcher falls back to num_seqs.
+    int  max_seqs;
+    // Quest page-level sparse attention (Glimmer h128/gqa16 i4r/i6r full-attention decode and tree
+    // verify; r4d_glimmer_quest.h). `sparse_tiles` points to [num_seqs][kv_heads][sparse_stride]
+    // sorted logical 16-token tile indices and `sparse_n_tiles` to [num_seqs][kv_heads] live
+    // counts (0 = dense). Null on every other row, and the SPARSE template parameter compiles the
+    // walk only where asked.
+    const int* sparse_tiles;
+    const int* sparse_n_tiles;
+    int  sparse_stride;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook
@@ -94,6 +105,17 @@ struct R4DArgs {
 // the end of cu_q.
 __host__ __device__ __forceinline__ int r4d_q_total(const R4DArgs& a) {
     return a.cu_q ? a.total_q : a.num_seqs * a.q_len;
+}
+// Live sparse tile count of sequence `seq`, KV head `kvh` (0: dense), read on device from the
+// selection buffer.
+__host__ __device__ __forceinline__ int r4d_sparse_n(const R4DArgs& a, int seq, int kvh) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return (a.sparse_tiles && a.sparse_n_tiles)
+         ? a.sparse_n_tiles[(size_t)seq * (size_t)a.kv_heads + kvh] : 0;
+#else
+    (void)a; (void)seq; (void)kvh;
+    return 0;
+#endif
 }
 
 extern "C" {
@@ -138,6 +160,11 @@ int  r4d_attn_prefill_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a);
+/* Muse Glimmer's sliding-window layers at decode and verify heights
+ * (r4d_attn_paged_h128_gqa16w.hip): head_dim 128, gqa 16, window >= 1, q_len <= 16. */
+int  r4d_attn_decode_h128_gqa16w_i8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t stream);
+long r4d_attn_decode_h128_gqa16w_scratch_bytes(const R4DArgs* a);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, gqa 4,
  * window >= 1. */
 int  r4d_attn_prefill_h128_gqa4w_i8kv  (const R4DArgs* a, hipStream_t stream);

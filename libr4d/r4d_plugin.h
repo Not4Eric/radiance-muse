@@ -169,6 +169,13 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* Muse Glimmer's sliding-window layers at decode and verify heights (r4d_attn_paged_h128_gqa16w.hip):
+ * head_dim 128, 16 queries per KV head, window >= 1, q_len <= 16. */
+int     r4d_rad_attn_decode_h128_gqa16w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_ghq_h128_gqa16w_i8(const RadArgs*, RadStream);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, 4 queries per
  * KV head, window >= 1. */
 int     r4d_rad_attn_prefill_h128_gqa4w_i8  (const RadArgs*, RadStream);
@@ -393,6 +400,30 @@ int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
+/* Rotated int4 / int6 caches at the same geometry (kv-cache-dtype i4r / i6r): the full
+ * attention layers of Muse Glimmer 1.5. */
+int     r4d_rad_attn_prefill_h128_gqa16_i4r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h128_gqa16_i6r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i4r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i6r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i6r(const RadArgs*, RadStream);
+/* Dense attn_paged_tree, causal with optional sliding window, 1..16 rows a sequence. */
+int     r4d_rad_attn_tree_decode_h128_gqa16_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_tree_decode_h128_gqa16_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_tree_decode_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_tree_decode_h128_gqa16_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_tree_decode_h128_gqa16_i6r_scratch(const RadArgs*);
+/* The same tree verify with the gate and rotated int8 quantiser in the merge
+ * (attn_paged_tree_gate_had_quant). */
+int     r4d_rad_attn_tree_decode_ghq_h128_gqa16_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_ghq_h128_gqa16_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_ghq_h128_gqa16_i6r(const RadArgs*, RadStream);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);
@@ -724,6 +755,7 @@ int  r4d_rad_ar_mhc_post_4rank(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs*, RadStream);
+int r4d_rad_qkv_norm_rope_kv_store(const RadArgs*, RadStream);
 int r4d_rad_rope_table            (const RadArgs*, RadStream);
 
 /* -- the int8 GEMMs, the activation quantisers and the device sampler --
@@ -764,7 +796,10 @@ int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_postnorm_add_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gated_quant_fp8 (const RadArgs*, RadStream);
+int r4d_rad_swiglu_clamped_quant_fp8(const RadArgs*, RadStream);
+int r4d_rad_swiglu_clamped_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int r4d_rad_gate_quant_fp8  (const RadArgs*, RadStream);
@@ -1086,6 +1121,7 @@ int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*
 int r4d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_postnorm_add_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_had_quant_i8g   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gate_quant_fp8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
@@ -1117,6 +1153,7 @@ int r4d_shape_attn_res_mix4    (const RadParam*, int, int operand, RadOpdDesc*);
  * Pure host code, like r4d_rows.cpp, r4d_layout.cpp and r4d_shapes.cpp. */
 int r4d_fuse_rmsnorm_quant_fp8   (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gated_quant_fp8     (const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_swiglu_clamped_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_router_sigmoid_topk_scatter(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gate_quant_fp8      (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_gemm_nt_q_gated_iqr (const RadParam*, int, uint64_t, int, RadFuseStep*);
@@ -1132,6 +1169,7 @@ int r4d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, uint64_t, int, R
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_attn_paged_tree_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 int r4d_rad_attn_umt5(const RadArgs*, RadStream);
 int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);

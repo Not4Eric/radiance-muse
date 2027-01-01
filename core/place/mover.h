@@ -673,9 +673,10 @@ public:
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
-     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
-     * running mean over about kTurnMean steps. */
-    void swap_demand(int64_t proposed);
+     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as running
+     * means over about kTurnMean steps. The global mean feeds shared arenas; each ordinary slab
+     * class follows its own mean. */
+    void swap_demand(const std::vector<Swap>& proposed);
     /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
      * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
     void flush_invalidations();
@@ -850,6 +851,9 @@ public:
     int   reserve_layer_stage(int32_t klass);
     int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
     void  republish(int32_t unit);
+    /* --vision-tower-placement disk: where a disk tower unit's bytes are this moment (one pinned
+     * buffer every rank reads zero-copy), or nowhere. The unit has no slot of its own. */
+    void  set_tower_address(int32_t unit, const void* host, const void* dev);
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
@@ -1136,10 +1140,12 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
-    /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
-     * promotion that found no free slab slot keeps every turnover slot free. */
-    float   demand_mean_ = 0.0f;
-    int64_t turn_boost_ = 0;
+    /* Running means of swaps proposed a step (swap_demand), globally for shared arenas and per
+     * class for ordinary slabs, and the steps left for which a promotion that found no free slab
+     * slot keeps every turnover slot free. */
+    float              demand_mean_ = 0.0f;
+    std::vector<float> demand_mean_by_class_;
+    int64_t            turn_boost_ = 0;
     static constexpr float   kTurnMean = 64.0f;
     static constexpr int64_t kTurnBoost = 512;
     /* The most slots a class's kept-free count falls by in one balance(): each slot given up is

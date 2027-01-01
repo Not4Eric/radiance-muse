@@ -110,8 +110,10 @@ using namespace rad::arch;
  * mostly idle, and the projection behind it otherwise streams its weight cold. All of the weight
  * (the read stops at its end), on steps of up to kPrefetchRows rows and kGdnOutPrefetchSeqs
  * sequences. Flash-Next at tp 2 under the draft head at depth 3: one stream 12.78 -> 12.58 ms a
- * step, four level. Reading the connection matrices the same way cost more than it gave: a read
- * here pays ~2 us of launch for what it saves. */
+ * step, four level. On one card (Qwen4-35B-A3B, DFlash2 at depth 7) all of these reads together
+ * take a step of 8 rows from 11.60 to 11.27 ms and one of 16 rows from 15.48 to 15.21. Reading the
+ * connection matrices the same way cost more than it gave: a read here pays ~2 us of launch for
+ * what it saves. */
 constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kGdnOutPrefetchSeqs  = 4;
 /* The rows from which a decode step is taken for a speculative verify, a step of several rows:
@@ -235,6 +237,7 @@ struct Model {
     bool    arm8 = false;
 
     rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
+    CoarseHead chead{};
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -410,7 +413,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
-    return RAD_OK;
+    return m.chead.declare(b, meta, m.g, m.df.dhead, m.nm.f("output.weight"),
+                           m.gguf ? m.nm.ckpt("output.weight") : m.nm.ckpt("lm_head.weight"),
+                           m.w_lm_head, m.b_hout, 0.0f);
 }
 
 /* Whether the container names a DFlash2 drafter at all (`draft.architectures`), by its
@@ -1844,8 +1849,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the delta nets' out projections, read beside their decode recurrent updates
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
-     * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
-    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+     * (kAttnOutPrefetchBytes). On one card only with a drafter: without one, a step has one row a
+     * sequence, where the reads gave nothing (Qwen4-35B-A3B, one request 6.37 -> 6.40 ms a step, two
+     * 7.69 -> 7.65, eight 13.45 -> 13.52). --weight-prefetch off declares none. */
+    if ((g.world > 1 || g.max_spec > 0) && !ctx->weight_prefetch_off &&
+        rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
             if (lay.full) {
                 lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);
@@ -2554,9 +2562,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, m.op_logits_fill, batch->n_out, brows(m.b_logits, batch->n_out));
             return;
         }
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
-                    brows(m.b_logits, batch->n_out));
+        if (batch->coarse_head)
+            m.chead.step(c, batch->n_out, m.b_hout);
+        else
+            RAD_ISSUE_N(c, m.op_logits, batch->n_out,
+                        brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                        brows(m.b_logits, batch->n_out));
     }
 }
 
@@ -2693,10 +2704,11 @@ static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
       "(world > 1 without vocab sharding), off always uses lm_head" },
+    RAD_ARCH_LM_HEAD_SCAN_OPTION,
 };
-extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" int rad_plugin_option_count(void) { return 2; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &kOptions[0] : nullptr;
+    return i >= 0 && i < 2 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

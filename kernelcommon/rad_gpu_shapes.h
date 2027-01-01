@@ -2385,6 +2385,31 @@ extern "C" int RAD_SHAPES_FN(shape_rmsnorm_had_quant_i8g)(const RadParam* p, int
     RAD_SHAPE_PICK(l);
 }
 
+#if RAD_SHAPES_IS_R4D
+/* postnorm_add_rmsnorm_had_quant_i8g: post-norm the delta, add into the residual, pre-norm the
+ * updated residual and quantise. Operands: delta x, residual inout, pre-norm gain w, codes q,
+ * f32 scales, optional bf16 norm output, post-norm gain w_post. */
+extern "C" int RAD_SHAPES_FN(shape_postnorm_add_rmsnorm_had_quant_i8g)(const RadParam* p, int n_p,
+                                                                      int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != RAD_SHAPES_SYM(I8_GROUP_WIDE))
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                               /* 0: x (delta) in */
+        opd(D, M, n),                               /* 1: residual inout */
+        opd((uint32_t)RAD_F32, n),                  /* 2: w (pre-norm gain) */
+        opd((uint32_t)RAD_I8, M, n),                /* 3: q (codes) */
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g), /* 4: scale */
+        opd(D, M, n),                               /* 5: out_bf16? */
+        opd((uint32_t)RAD_F32, n),                  /* 6: w_post (post-norm gain) */
+    };
+    RAD_SHAPE_PICK(l);
+}
+#endif
+
 extern "C" int RAD_SHAPES_FN(shape_gated_had_quant_i8g)(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
 

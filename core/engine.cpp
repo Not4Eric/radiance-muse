@@ -1341,7 +1341,26 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     sc.draft_coupling = cfg_.draft_coupling;
     sc.draft_verify_block = cfg_.draft_verify_block;
     sc.draft_verify_traversal = cfg_.draft_verify_traversal;
+    /* The coarse head (rad_declare_coarse_head), unless this deployment reads whole rows itself
+     * (KL runs, calibration) or adds to a token's logit before the sampler (think-exit). */
+    Program& prog = static_cast<Builder*>(b)->program();
+    if (prog.coarse_logits && cfg_.tp == 1 && !cfg_.kld() && !cfg_.calib() &&
+        !cvec_.has_think_exit() && cfg_.control_vector_slots <= 0) {
+        sc.coarse_logits = prog.coarse_logits;
+        sc.coarse_hidden = prog.coarse_hidden;
+        sc.coarse_exact  = prog.coarse_exact;
+        sc.coarse_out    = prog.logits_buf;
+        sc.coarse_cap    = prog.coarse_cap;
+        sc.coarse_embd   = prog.buffers[prog.coarse_hidden].decl.shape[1];
+    }
     RAD_TRY(smp.declare(b, sc));
+    prog.coarse_on = smp.has_refine();
+    if (rank == 0 && !sizing && prog.coarse_logits)
+        RAD_INFO("output layer: %s", prog.coarse_on
+                 ? "the coarse head scores the vocabulary, the lm_head the best candidates; a "
+                   "request with penalties, DRY, an n-gram ban, logprobs or scores, or one that "
+                   "samples with neither top-k nor min-p, reads the whole lm_head"
+                 : "the whole lm_head every step; the coarse head has no use in this deployment");
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
      * same chain against its own buffer. PERSIST, since the step loop copies it back after the
@@ -1509,7 +1528,7 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     std::vector<Swap> swaps;
     if (r.heat.step(&swaps) < 0) return;
     /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-    r.mover.swap_demand((int64_t)swaps.size());
+    r.mover.swap_demand(swaps);
     for (const Swap& s : swaps) {
         /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
          * a dropped proposal stays busy forever. */
@@ -1662,7 +1681,7 @@ void Engine::rank_loop(int index) {
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
                         s = issue_think_exit_rows(r);
-                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf, b->draft_pass == 0 && b->coarse_head);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
@@ -1863,6 +1882,7 @@ int Engine::step_loop() {
              flex_pending_.load(std::memory_order_acquire) ||
              quiet_pending_.load(std::memory_order_acquire) ||
              tp_gate_contended(tp_cards) ||
+             tower_hold_expired() ||
              (broker_ && !ranks_.empty() && ranks_[0]->kv.flex()))) {
             if (gpu_work_pending) {
                 const int drc = drain_streams();
@@ -1881,6 +1901,7 @@ int Engine::step_loop() {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {
+            tower_idle_tick();
             flex_service();
             quiet_service();
             flex_room_tick(rad_mono_ns());
@@ -1891,6 +1912,9 @@ int Engine::step_loop() {
         /* Read before the step looks for work, so a request added after it found none still wakes
          * the idle wait below. */
         const uint64_t woke = issued ? 0 : sched_.wake_seq();
+        /* The replies that ended in the last step or were cancelled since, before a new step or an
+         * admission wants their pages. */
+        if (const int rs = save_replies(&gpu_work_pending); rs < 0) return fail_loop(rs);
         int step_st = RAD_OK;
         if (issued) sched_.promote_next();
         else        b = sched_.step(&step_st);
@@ -2675,19 +2699,45 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
 /* After the KV carve, the snapshot store and Scheduler::init. Every rank carved a stage or none
  * did (KVManager::plan_groups decides on the same config and plans). */
 int Engine::ckpt_stage_open() {
+    if (cfg_.reply_snapshot && !ranks_.empty()) reply_snapshot_open();
     bool staged = !ranks_.empty() && ck_store_.enabled();
-    for (auto& rk : ranks_) staged = staged && rk->kv.ckpt_stage() != nullptr;
-    if (!staged) return RAD_OK;
+    int64_t slots = INT64_MAX;
+    for (auto& rk : ranks_) {
+        staged = staged && rk->kv.ckpt_stage() != nullptr;
+        slots = std::min(slots, rk->kv.ckpt_stage_slots());
+    }
+    ckpt_cuts_ = 0;
+    if (!staged) {
+        /* The geometry already said a prefill keeps its checkpoints inside its chunk; the stage
+         * that would hold them is missing, so the scheduler plans as before (every interval splits
+         * a chunk, which under exact is still on the interval's grid) and says so. */
+        if (geo_.inside > 0)
+            RAD_INFO("checkpoint inside: off after all -- %s; every checkpoint interval splits a "
+                     "prefill chunk",
+                     !ck_store_.enabled() ? "the snapshot store is off"
+                                          : "no checkpoint stage was carved on the card (a "
+                                            "snapshot carries more than the linear state)");
+        return RAD_OK;
+    }
     ck_stage_off_.assign(ranks_.size(), {});
     ck_stage_lb_.assign(ranks_.size(), {});
     for (size_t ri = 0; ri < ranks_.size(); ++ri)
         ranks_[ri]->kv.ckpt_stage_layout(&ck_stage_off_[ri], &ck_stage_lb_[ri]);
     ckpt_inside_ = ckpt_snap_ok_;
+    ckpt_cuts_ = std::min<int64_t>(geo_.inside, slots);
+    if (geo_.inside > ckpt_cuts_)
+        RAD_INFO("checkpoint inside: %lld a chunk, not %lld -- the stage holds %lld snapshots",
+                 (long long)ckpt_cuts_, (long long)geo_.inside, (long long)slots);
     sched_.set_ckpt_inside(ckpt_inside_);
+    sched_.set_inside_cuts(ckpt_cuts_);
     RAD_INFO("checkpoint stage: %s a rank on the card; %s",
              humanb(ranks_[0]->kv.ckpt_stage_bytes()).c_str(),
-             ckpt_inside_ ? "a prompt's tail snapshot is taken inside its last chunk"
-                          : "every snapshot at a chunk's end");
+             ckpt_cuts_ > 0
+                 ? fmt("%lld snapshots of %s: a prefill alone in its step takes its checkpoints "
+                       "inside its chunk, one for each", (long long)ckpt_cuts_,
+                       humanb(ranks_[0]->kv.checkpoint_live_bytes()).c_str()).c_str()
+             : ckpt_inside_ ? "a prompt's tail snapshot is taken inside its last chunk"
+                            : "every snapshot at a chunk's end");
     return RAD_OK;
 }
 
@@ -2695,25 +2745,99 @@ int Engine::ckpt_stage_arm(const RadBatch* b) {
     if (ck_stage_off_.empty() || ck_stage_off_.size() != ranks_.size() || ck_stage_off_[0].empty())
         return RAD_OK;
     const StepEntry* in = nullptr;
+    int32_t rows[kMaxStepCkpts];
+    int n_cut = 0;
     if (b && b->ckpt_cut > 0)
         for (const StepEntry& e : sched_.plan().e)
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && e.ckpt_tok + 1 < e.n_tokens) in = &e;
+            if (const int n = ckpt_cuts_of(e, rows); n > 0) { in = &e; n_cut = n; }
     if (!in) {
+        ckpt_cut_rows_.clear();
         for (size_t ri = 0; ri < ranks_.size(); ++ri)
             ranks_[ri]->ctx.set_ckpt_snap(nullptr, ckpt_slots_, ck_stage_off_[ri], ck_stage_lb_[ri]);
         return RAD_OK;
     }
-    if (in->ckpt_tok + 1 != b->ckpt_cut || !state_slots_of(in->seq, &ckpt_slots_)) {
-        RAD_ERR("step %d: sequence %llu's checkpoint inside the step (row %d) is not the batch's "
-                "(%d), or its state slots are gone", b->step, (unsigned long long)in->seq,
-                (int)in->ckpt_tok, (int)b->ckpt_cut);
+    /* The stage holds one snapshot a cut: one for a spanned tail, ckpt_cuts_ under
+     * --checkpoint-inside (the scheduler plans no more). */
+    const int64_t room = std::max<int64_t>(ckpt_cuts_, 1);
+    if (rows[0] != b->ckpt_cut || n_cut > room || !state_slots_of(in->seq, &ckpt_slots_)) {
+        RAD_ERR("step %d: sequence %llu's checkpoints inside the step (%d, the first at row %d) "
+                "are not the batch's (row %d), outnumber the stage's %lld snapshots, or its state "
+                "slots are gone", b->step, (unsigned long long)in->seq, n_cut, (int)rows[0],
+                (int)b->ckpt_cut, (long long)room);
         return RAD_E_STATE;
     }
+    ckpt_cut_rows_.assign(rows, rows + n_cut);
     /* The step writes the stage; the last snapshot left it on the same stream (save_checkpoints). */
     for (size_t ri = 0; ri < ranks_.size(); ++ri)
         ranks_[ri]->ctx.set_ckpt_snap(ranks_[ri]->kv.ckpt_stage(), ckpt_slots_,
-                                      ck_stage_off_[ri], ck_stage_lb_[ri]);
+                                      ck_stage_off_[ri], ck_stage_lb_[ri], ckpt_cut_rows_.data(),
+                                      n_cut, ranks_[ri]->kv.ckpt_stage_slot_bytes());
     return RAD_OK;
+}
+
+/* --reply-snapshot, or why it does nothing here. */
+void Engine::reply_snapshot_open() {
+    const KVManager& kv = ranks_[0]->kv;
+    const RadDrafterDecl& d = ranks_[0]->program.drafter;
+    bool linear = false;
+    for (const KVGroupPlan& p : kv.plans()) linear = linear || p.stateful();
+    const char* why = nullptr;
+    if (!cfg_.prefix_cache)
+        why = "the prefix cache is off";
+    else if (cfg_.prefix_exact)
+        why = "it needs --prefix-resume nearest (exact resumes only on the prompt's grid)";
+    else if (linear)
+        why = "the model keeps recurrent or convolution state, which has moved past the reply's last "
+              "block boundary when the reply ends";
+    else if (!kv.has_window_snapshot())
+        why = "the model has no sliding window: the prefix cache already resumes inside a reply";
+    else if (!ck_store_.enabled())
+        why = "there are no snapshot slots (--checkpoint-slots, --checkpoint-interval)";
+    else if (cfg_.n_spec > 0 && d.kind != RAD_DRAFT_NONE && d.depth > 0 && !drafter_snap_)
+        why = "the drafter's own cache is not in the snapshot (a block drafter's window is)";
+    else if (ranks_.size() > 1)
+        why = "it runs on one GPU";
+    if (why) {
+        RAD_WARN("--reply-snapshot on does nothing here: %s", why);
+        return;
+    }
+    sched_.set_reply_snapshot(true);
+    RAD_INFO("reply snapshot: on -- the sliding window is also kept where a reply ends, at its last "
+             "%lld-token boundary, one %s copy a reply", (long long)geo_.quantum,
+             humanb(kv.checkpoint_bytes()).c_str());
+}
+
+/* The window behind the end of each reply that is due one (Scheduler::close_request keeps its pages
+ * until the copy is issued). Everything that wrote those pages is ahead of the copy on the rank's
+ * stream -- the steps, and the drafter's context pass of the last one -- and whatever takes the
+ * pages next comes behind it on the same stream, so nothing waits here. A step issued ahead for a
+ * finished request writes past the reply's end only. */
+int Engine::save_replies(bool* issued) {
+    if (!sched_.replies_due()) return RAD_OK;
+    return sched_.locked([&]() -> int {
+        KVManager& kv = ranks_[0]->kv;
+        for (const Scheduler::ReplyDue& d : sched_.take_replies_locked()) {
+            int32_t slot = -1;
+            if (!state_slots_of(d.id, &ckpt_slots_) || !kv.window_rows(d.id, d.pos, &ckpt_win_)) {
+                RAD_WARN("reply snapshot: sequence %llu's at %lld is skipped, the window behind it "
+                         "is not held", (unsigned long long)d.id, (long long)d.pos);
+            } else if ((slot = sched_.reserve_reply_locked(d)) >= 0) {
+                int rc = fence_p2p_snap_locked(slot);
+                if (rc >= 0)
+                    rc = kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
+                                            ranks_[0]->ctx.stream(), &ckpt_win_);
+                if (rc < 0) {
+                    RAD_ERR("could not snapshot sequence %llu at the end of its reply (%lld) into "
+                            "checkpoint slot %d: %s", (unsigned long long)d.id, (long long)d.pos,
+                            (int)slot, rad_strerror(rc));
+                    return rc;
+                }
+                *issued = true;
+            }
+            sched_.finish_reply_locked(d, slot);
+        }
+        return RAD_OK;
+    });
 }
 
 /* Snapshot after the step that produced the state. Linear state is what the chunk's last token
@@ -2728,28 +2852,31 @@ int Engine::save_checkpoints() {
     const StepPlan& plan = sched_.plan();
     bool any_save = false;
     for (const StepEntry& e : plan.e)
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) { any_save = true; break; }
+        if ((e.ckpt_slot >= 0 && e.ckpt_tok >= 0) || e.n_ckpt_more > 0) { any_save = true; break; }
     if (any_save) {
         const int ss = sched_.locked([&]() -> int {
-            for (const StepEntry& e : plan.e) {
-                if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
-                if (ckpt_save_skip_) continue;     /* marked by the caller; nothing copied */
+            /* One checkpoint of entry `e`: its row `tok` within the entry, its slot `ck_slot`, and
+             * for one inside the chunk taken through the stage, its snapshot there (`k`, the
+             * order rad_ckpt_cuts gives; -1 for one at the chunk's end). */
+            auto save_one = [&](const StepEntry& e, const int32_t tok, const int32_t ck_slot,
+                                const int k) -> int {
+                if (ckpt_save_skip_) return RAD_OK;   /* marked by the caller; nothing copied */
                 /* A request cancelled while the step was in flight (including a disk checkpoint
                  * restore failure that skipped restoring its recurrent state) still holds its live
                  * state slots until commit() runs; do not overwrite the checkpoint slot with
                  * unrestored or cancelled state. */
                 if (!e.req || e.req->state != ReqState::Running) {
-                    sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
-                    continue;
+                    sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + tok + 1);
+                    return RAD_OK;
                 }
-                if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
+                if (!state_slots_of(e.seq, &ckpt_slots_)) return RAD_OK;
                 /* The window behind the checkpoint position. This step's chunk reaches it, and
                  * a window slides only from a step's first query, so a miss in a trunk group is a
                  * broken invariant, and committing the slot would leave it holding another
                  * sequence's pages. */
                 bool bad_drafter = false;
                 if (ranks_[0]->kv.has_window_snapshot() &&
-                    !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
+                    !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + tok + 1,
                                                &ckpt_win_, &bad_drafter)) {
                     /* Only the drafter's window missing: the drafter is an optimisation, so skip
                      * this checkpoint (not committed, counted) instead of failing the engine. */
@@ -2759,44 +2886,57 @@ int Engine::save_checkpoints() {
                             RAD_WARN("sequence %llu: the drafter's window behind checkpoint %d is "
                                      "not held; checkpoint not committed (occurrence %d; first 4, "
                                      "then every 64th)", (unsigned long long)e.seq,
-                                     (int)(e.ctx_len + e.ckpt_tok + 1), n_bad);
-                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
-                        continue;
+                                     (int)(e.ctx_len + tok + 1), n_bad);
+                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + tok + 1);
+                        return RAD_OK;
                     }
                     RAD_ERR("sequence %llu: the window behind checkpoint %d is not held",
-                            (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
+                            (unsigned long long)e.seq, (int)(e.ctx_len + tok + 1));
                     return RAD_E_STATE;
                 }
                 /* A checkpoint inside the step is in the stage already (rad_ckpt_snap) and goes
                  * to the host slot from there in one copy; one at the chunk's end is copied from
                  * the live slots. Fence any async P2P snapshot persistence still writing this slot. */
-                if (const int fs = fence_p2p_snap_locked(e.ckpt_slot); fs < 0) {
+                if (const int fs = fence_p2p_snap_locked(ck_slot); fs < 0) {
                     RAD_ERR("sequence %llu: could not fence pending P2P snapshot on slot %d: %s",
-                            (unsigned long long)e.seq, (int)e.ckpt_slot, rad_strerror(fs));
+                            (unsigned long long)e.seq, (int)ck_slot, rad_strerror(fs));
                     return fs;
                 }
-                const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
+                const bool inside = tok + 1 < e.n_tokens && !ck_stage_off_.empty();
+                /* A checkpoint inside the step that the step did not snapshot (the batch carried
+                 * no cut for it, ckpt_stage_arm) would hand the host slot a stale stage. The
+                 * scheduler plans none (Scheduler::step drops them from a step that is not one
+                 * prefill alone), so this is a broken invariant: not committed, and said. */
+                if (inside && (k < 0 || (size_t)k >= ckpt_cut_rows_.size() ||
+                               ckpt_cut_rows_[(size_t)k] != tok + 1)) {
+                    RAD_ERR("sequence %llu: checkpoint %lld lies inside the step, which took no "
+                            "snapshot there; not committed", (unsigned long long)e.seq,
+                            (long long)(e.ctx_len + tok + 1));
+                    sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + tok + 1);
+                    return RAD_OK;
+                }
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
                     if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                     int s = RAD_OK;
                     if (!inside) {
                         s = rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_);
+                                                   ck_slot, rk->ctx.stream(), &ckpt_win_);
                     } else {
                         /* The layers the step did not snapshot (rad_ckpt_snap) are the ones it did
                          * not change: a drafter head's state, which moves only in the drafter's
                          * passes behind this copy. */
                         s = rk->kv.checkpoint_stage_rest(
                             ckpt_slots_.data(), (int)ckpt_slots_.size(), rk->ctx.stream(),
-                            [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li); });
+                            [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li, k); },
+                            k);
                         if (s >= 0)
-                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream());
+                            s = rk->kv.checkpoint_stage_out(ck_slot, rk->ctx.stream(), k);
                     }
                     if (s < 0) {
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
-                                (int)e.ckpt_slot, rad_strerror(s));
+                                (int)ck_slot, rad_strerror(s));
                         if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                         return s;
                     }
@@ -2818,13 +2958,13 @@ int Engine::save_checkpoints() {
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         (void)rad_stream_sync(rk->ctx.stream());
                         const unsigned char* p =
-                            (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
+                            (const unsigned char*)rk->kv.checkpoint_ptr(ck_slot);
                         const int64_t nb = rk->kv.checkpoint_bytes();
                         const uint64_t h = p ? fnv1a64(p, (size_t)nb) : kFnv1a64Basis;
                         RAD_INFO("ckpt-hash seq=%llu pos=%lld rank=%zu inside=%d bytes=%lld %016llx",
                                  (unsigned long long)e.seq,
-                                 (long long)(e.ctx_len + e.ckpt_tok + 1), ri,
-                                 (int)(e.ckpt_tok + 1 < e.n_tokens), (long long)nb,
+                                 (long long)(e.ctx_len + tok + 1), ri,
+                                 (int)(tok + 1 < e.n_tokens), (long long)nb,
                                  (unsigned long long)h);
                         int64_t off = 0;
                         for (const KVGroupPlan& gp : rk->kv.plans()) {
@@ -2852,6 +2992,16 @@ int Engine::save_checkpoints() {
                     }
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }
+                return RAD_OK;
+            };
+            for (const StepEntry& e : plan.e) {
+                int k = 0;   /* the stage's snapshot for the entry's next checkpoint inside it */
+                int st = RAD_OK;
+                for_each_ckpt(e, [&](int32_t tok, int32_t ck_slot) {
+                    if (st < 0) return;
+                    st = save_one(e, tok, ck_slot, tok + 1 < e.n_tokens ? k++ : -1);
+                });
+                if (st < 0) return st;
             }
             return RAD_OK;
         });

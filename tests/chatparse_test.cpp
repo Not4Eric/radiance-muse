@@ -3500,6 +3500,45 @@ TEST(muse_doubled_tool_name_normalizes_to_declared_tool) {
     CHECK_EQ(stream_all(*rp, reply), std::string(""));
 }
 
+/* A bare tool name the model qualified, as its template's `ns.tool` examples do, is that tool; a
+ * name that could mean another tool, or none, reaches the client as written. */
+TEST(muse_qualified_tool_name_normalizes_to_the_one_declared_tool_in_it) {
+    json tools = json::array();
+    for (const char* n : { "bash", "read_file", "git.log" })
+        tools.push_back({ { "type", "function" }, { "function", { { "name", n }, { "parameters",
+            { { "type", "object" }, { "properties", { { "path", { { "type", "string" } } } } } } } } } });
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::pair<const char*, const char*> names[] = {
+        { "bash", "bash" }, { "bash.exec", "bash" }, { "bash.bash", "bash" },
+        { "functions.bash", "bash" }, { "functions.bash.exec", "bash" },
+        { "read_file.exec", "read_file" }, { "git.log", "git.log" },
+        /* two tools, a declared namespace, an empty part, no tool: as written */
+        { "bash.read_file", "bash.read_file" }, { "git.bash", "git.bash" },
+        { "bash.", "bash." }, { ".bash", ".bash" }, { "bash..exec", "bash..exec" },
+        { "exec.exec", "exec.exec" }, { "bash_tool", "bash_tool" }, { "BASH.exec", "BASH.exec" },
+    };
+    for (const auto& [wrote, want] : names) {
+        const std::string reply = std::string("to=") + wrote +
+            "<|message|><atem:function_calls>\n<atem:invoke name=\"" + wrote + "\">\n"
+            "<atem:parameter name=\"path\">git status</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string(want));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"git status\"}"));
+        CHECK_EQ(m.content, std::string());
+        CHECK_EQ(stream_all(*rp, reply), std::string(""));
+    }
+}
+
 /* A reply with no reasoning opens on the user channel, and the header is not content. */
 TEST(a_muse_reply_that_opens_on_the_content_channel_drops_its_header) {
     for (bool tools : { false, true }) {
@@ -3735,6 +3774,88 @@ TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {
                  std::string("to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi"));
         CHECK_EQ(stream_all(*no_extract, raw), std::string());
     }
+}
+
+/* A tool's channel carries calls. Text the model writes there outside a section is content, as
+ * prose around a call is in every format, and the reply is marked as having left the format;
+ * the channel's own framing is neither. */
+TEST(muse_text_on_a_tool_channel_is_content_and_marks_the_reply) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string plan = " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>";
+    const std::string next = "<|eom|><|start|>assistant to=";
+    struct Case { std::string reply, content, reasoning; size_t calls; bool strict; };
+    const std::vector<Case> cases = {
+        /* arguments, or prose, with no section around them */
+        { plan + "{\"path\": \"a.txt\"}<|eot|>", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { plan + "\n{\"path\": \"a.txt\"}\n", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { " to=read<|message|>I can not read it.<|eom|>", "I can not read it.", "", 0, false },
+        /* an invoke with no section opener is not a call, and is not lost either */
+        { " to=read<|message|><atem:invoke name=\"read\"></atem:invoke>",
+          "<atem:invoke name=\"read\"></atem:invoke>", "", 0, false },
+        /* a recipient that is no tool */
+        { " to=final<|message|>The answer.<|eot|>", "The answer.", "", 0, false },
+        { " to=self<|message|>r" + next + "final<|message|>The answer.<|eot|>", "The answer.", "r",
+          0, false },
+        /* text, then another channel */
+        { plan + "One. " + next + "user<|message|>Two.<|eot|>", "One. Two.", "Plan.", 0, false },
+        { plan + "One." + next + "self<|message|> More." + next + "read<|message|>" + call,
+          "One.", "Plan. More.", 1, false },
+        /* text before and after a section: the call is still the call */
+        { plan + "Reading:\n" + call, "Reading:", "Plan.", 1, false },
+        { plan + call + "\nDone.<|eot|>", "Done.", "Plan.", 1, false },
+        /* a '<' that begins nothing, and a section opener that is never finished */
+        { plan + "a < b, a <| b", "a < b, a <| b", "Plan.", 0, false },
+        { plan + "<atem:function", "<atem:function", "Plan.", 0, false },
+        /* a channel left without a call is outside the format even when it holds nothing */
+        { plan + "<|eot|>", "", "Plan.", 0, false },
+        { plan + " " + next + "user<|message|>Hi<|eot|>", "Hi", "Plan.", 0, false },
+        /* framing with no header after it is dropped, never content */
+        { plan + "One.<|eom|><|eot|>", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant to=re", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|> Two.", "One.Two.", "Plan.", 0, false },
+        { " to=read<|message|>to=user<|message|>Hi", "Hi", "", 0, false },
+        /* A well-formed call, with each way a turn ends, reads as it did and stays strict. */
+        { plan + call, "", "Plan.", 1, true },
+        { plan + "\n" + call + "\n", "", "Plan.", 1, true },
+        { plan + call + "<|eot|>", "", "Plan.", 1, true },
+        { plan + call + "\n<|eot|>\n", "", "Plan.", 1, true },
+        { plan + call + "<|eom|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|eot|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant to=re", "", "Plan.", 1, true },
+        { plan + call + "\n" + next + "read<|message|>\n" + call + "<|eot|>", "", "Plan.", 2, true },
+        { " to=commentary<|message|>Reading. " + next + "read<|message|>" + call + next +
+              "user<|message|>Done.<|eot|>", "Reading. Done.", "", 1, true },
+    };
+    for (const Case& c : cases) {
+        bool strict = !c.strict;
+        const ReplyMessage m = reply_parse(*rp, c.reply, &strict);
+        if (m.content != c.content || m.reasoning != c.reasoning || m.calls.size() != c.calls ||
+            strict != c.strict)
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls, " +
+                            (strict ? "strict" : "not strict"));
+        for (const ReplyCall& k : m.calls) {
+            CHECK_EQ(k.name, std::string("read"));
+            CHECK_EQ(k.arguments, std::string("{\"path\":\"a.txt\"}"));
+            CHECK(k.closed);
+        }
+        const std::string e = stream_all(*rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+    /* The text is streamed as it comes, not held to the end of the channel. */
+    auto s = rp->open();
+    std::vector<ReplyEvent> ev;
+    s->feed(plan + "The file is large", &ev);
+    CHECK_EQ(s->message().content, std::string("The file is large"));
 }
 
 /* Regression tests for issue #1473: ATEM blocks (whole or bare openers) quoted inside `to=self`

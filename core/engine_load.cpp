@@ -1,3 +1,4 @@
+/* Modified for the private Glimmer DFlash2 selector placement experiment, December 2026. */
 /* engine_load.cpp -- weight loading, relayout, refill, host-pool filling, and expert profile load.
  *
  * Extracted from core/engine_bringup.cpp; also included directly by loader unit tests under
@@ -13,6 +14,7 @@
 #include "format/radfile.h"
 #include "format/share.h"
 #include "format/table_copy.h"
+#include "place/glimmer_selector.h"
 #include "format/table_share.h"
 #include "rad_plugin.h"
 
@@ -1762,7 +1764,9 @@ int Engine::load_weights() {
 
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
          * returns RAD_OK with `enabled() == false`. */
-        RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+        HeatParams hp{};
+        hp.decay = cfg_.heat_decay;
+        RAD_TRY(r->heat.init(r->plan, hp));
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes
@@ -1789,6 +1793,15 @@ int Engine::load_weights() {
                 for (rad_weight wi : mu.weights)
                     if (wi > 0 && (size_t)wi < shared_tower_w.size()) shared_tower_w[(size_t)wi] = 1;
             }
+        }
+        /* --vision-tower-placement disk: a tower weight is read for an encode, not at load, so
+         * its unit has no slot and no address here. The loader still fills in its tier, site and
+         * plane offsets above, which Engine::load_towers reads it by. */
+        std::vector<uint8_t> disk_tower_w(r->program.weights.size(), 0);
+        for (const MoveUnit& mu : r->plan.units) {
+            if (!mu.tower_disk) continue;
+            for (rad_weight wi : mu.weights)
+                if (wi > 0 && (size_t)wi < disk_tower_w.size()) disk_tower_w[(size_t)wi] = 1;
         }
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
@@ -1837,6 +1850,12 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
+            if (r->program.glimmer_pinned((rad_weight)i) &&
+                (!e || w.tier != Tier::HostPinned || w.site != Site::DeviceZeroCopy ||
+                 file_->plane(*e, 0).bytes != (uint64_t)glimmer::table_bytes)) {
+                RAD_ERR("Glimmer selector GTT: unexpected source or placement for '%s'", w.name.c_str());
+                return RAD_E_STATE;
+            }
             for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
             if (e) {
                 for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)
@@ -1964,6 +1983,7 @@ int Engine::load_weights() {
                 continue;
             }
 
+            if (disk_tower_w[i]) continue;
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             if (!slot || !slot->ptr) {
                 /* A file-tier unit has no address until the mover stages it (spec §5.4). */
@@ -1977,6 +1997,14 @@ int Engine::load_weights() {
              * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first runs
              * after this, in Ctx::init. */
             w.ptr = slot->ptr;
+            if (r->program.glimmer_pinned((rad_weight)i)) {
+                const Pool& pool = r->pools.host_pinned();
+                if (!glimmer::valid_slot(w, rad_dev_device_ptr(w.ptr), rad_dev_host_ptr(w.ptr),
+                                         pool.kind(), pool.base(), pool.bytes())) {
+                    RAD_ERR("Glimmer selector GTT: invalid host mapping for '%s'", w.name.c_str());
+                    return RAD_E_STATE;
+                }
+            }
 
             /* Replicated encoder-tower units on rank > 0 reuse rank 0's pinned host copy, which
              * rank 0 already loaded above; skip reading and overwriting it. */
@@ -2055,6 +2083,47 @@ int Engine::load_weights() {
         }
     }
 
+    /* --vision-tower-placement disk: rank 0's tower units, and on every rank the unit that holds
+     * the same weights, by name (the plans come from one program, so a unit's first weight
+     * names it on each). The units are laid out in one buffer in rank 0's order. */
+    disk_towers_.clear();
+    if (cfg_.tower_resolved == TablePlacement::Disk && !ranks_.empty()) {
+        const Plan& p0 = ranks_[0]->plan;
+        int64_t off = 0;
+        for (size_t u = 0; u < p0.units.size(); ++u) {
+            const MoveUnit& mu = p0.units[u];
+            if (!mu.tower_disk) continue;
+            DiskTower t;
+            t.key     = mu.weights.empty() ? std::string() : ranks_[0]->program.weights[mu.weights[0]].name;
+            t.weights = mu.weights;
+            t.offset  = off;
+            t.bytes   = align_up(mu.bytes, (int64_t)RAD_ALIGN_UNIT);
+            off += t.bytes;
+            for (const auto& r : ranks_) {
+                int32_t found = -1;
+                for (size_t v = 0; v < r->plan.units.size(); ++v) {
+                    const MoveUnit& mv = r->plan.units[v];
+                    if (mv.tower_disk && !mv.weights.empty() &&
+                        r->program.weights[mv.weights[0]].name == t.key) {
+                        found = (int32_t)v;
+                        break;
+                    }
+                }
+                t.unit.push_back(found);
+            }
+            disk_towers_.push_back(std::move(t));
+        }
+        for (const DiskTower& t : disk_towers_)
+            for (int32_t v : t.unit)
+                if (v < 0) {
+                    RAD_ERR("--vision-tower-placement disk: encoder tower '%s' is on no unit of a "
+                            "rank", t.key.c_str());
+                    return RAD_E_STATE;
+                }
+        RAD_INFO("--vision-tower-placement disk: %zu encoder tower unit(s), %s, read from %s for "
+                 "each encode", disk_towers_.size(), humanb(off).c_str(), cfg_.model.c_str());
+    }
+
     if (n_missing) {
         RAD_ERR("%lld declared weights are absent from the container; the model cannot run",
                 (long long)n_missing);
@@ -2103,6 +2172,23 @@ int Engine::load_weights() {
     const int pool_st = pool.finish();
     RAD_TRY(sw_st);
     RAD_TRY(pool_st);
+    /* At this point the I/O sweep and every host writer have finished. Compare all
+     * published bytes with the two unchanged container planes before any inference. */
+    for (const auto& r : ranks_) {
+        if (!r->program.glimmer_selector[0]) continue;
+        for (const rad_weight h : r->program.glimmer_selector) {
+            const auto& w = r->program.weights[h];
+            const auto* e = file_->find(w.source);
+            if (!e || !glimmer::byte_exact(w, file_->data(file_->plane(*e, 0)),
+                                            file_->plane(*e, 0).bytes)) {
+                RAD_ERR("Glimmer selector GTT: host payload mismatch for '%s'", w.name.c_str());
+                return RAD_E_STATE;
+            }
+        }
+        rad_dev_host_wrote();
+        RAD_INFO("Glimmer selector GTT: 2 BF16 tables, %lld bytes, mapped host, byte-exact",
+                 (long long)(2 * glimmer::table_bytes));
+    }
     load_progress_.phase = LoadProgress::kStarting;
     if (!staged.empty() && file_)
         RAD_INFO("load: %zu weight(s), %s of planes, rearranged for their kernels by %d worker(s) "
@@ -2349,4 +2435,191 @@ int64_t Engine::fill_host(int64_t max_bytes) {
 
 
 #endif /* !RAD_LOADER_INTERNALS_TEST */
+
+#ifndef RAD_LOADER_INTERNALS_TEST
+/* --vision-tower-placement disk. Between images the encoder towers are in the container only.
+ * Before an encode this reads them the way the load reads a host-pool unit: rank 0's program and
+ * its share of every plane, through the same run planner and relayout workers, into one pinned
+ * buffer that every rank reads zero-copy. Called on the step thread while every rank waits
+ * between steps, so the publishes below land before any of them issues the encode. */
+int Engine::load_towers(std::string* why) {
+    if (disk_towers_.empty() || tower_buf_.p) return RAD_OK;
+    if (!file_) {
+        if (why) *why = "the model was not loaded from a container";
+        return RAD_E_STATE;
+    }
+    if (side_) {
+        if (why) *why = "the model's weights come from a sidecar";
+        return RAD_E_STATE;
+    }
+    int64_t want = 0;
+    for (const DiskTower& t : disk_towers_) want = std::max(want, t.offset + t.bytes);
+    if (!tower_buf_.reserve(align_up(want, (int64_t)RAD_ALIGN_UNIT))) {
+        if (why) *why = fmt("%s of pinned host memory could not be locked", humanb(want).c_str());
+        return RAD_E_NOMEM;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    Rank& r0 = *ranks_[0];
+    const Plan& p0 = r0.plan;
+    std::vector<LoadRun> runs;
+    std::vector<StagedWeight> staged;
+    int64_t total = 0;
+    auto undo = [&](int rc, const std::string& w) {
+        if (why) *why = w;
+        tower_buf_.reset();
+        return rc;
+    };
+    for (const DiskTower& t : disk_towers_) {
+        const MoveUnit& mu = p0.units[(size_t)t.unit[0]];
+        uint8_t* base = (uint8_t*)tower_buf_.p + t.offset;
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const size_t i = (size_t)mu.weights[k];
+            const WeightInfo& w = r0.program.weights[i];
+            if (w.alias_of > 0) continue;
+            const RadFileEntry* e = file_->find(w.source);
+            if (!e) return undo(RAD_E_NOTFOUND, fmt("'%s' is not in the container", w.source.c_str()));
+            PlaneShare sh[RAD_ENC_MAX_PLANES];
+            std::string err;
+            if (weight_share(w, file_->encoding(*e), e->rank, e->shape, cfg_.tp, 0, sh, &err) != RAD_OK)
+                return undo(RAD_E_SHAPE, fmt("'%s': %s", w.name.c_str(), err.c_str()));
+            const int rc = plan_container_weight(*file_, *e, r0.program, i, sh, 0, r0.device,
+                                                 base + mu.offset[k], /*dev=*/false, runs, staged, &total);
+            if (rc != RAD_OK) return undo(rc, fmt("'%s': %s", w.name.c_str(), rad_strerror(rc)));
+        }
+    }
+    /* The sweep reads through pinned staging windows and copies from them into place, so every
+     * byte crosses memory twice and half a GiB of windows is pinned first. A run that lands in
+     * host memory, is one dense stretch, and is block-aligned at both ends goes straight from the
+     * drive into the buffer instead; the loader's own file tier reads that way (FileTier::read).
+     * What does not qualify keeps the sweep. */
+    std::vector<LoadRun> direct, windowed;
+    const int64_t B = DirectFile::alignment();
+    int64_t direct_bytes = 0;
+    for (const LoadRun& q : runs) {
+        const int64_t bytes = (q.ny - 1) * q.sp + q.wb;
+        const bool ok = q.stage < 0 && q.dev == 0 && q.sp == q.wb && bytes == q.ny * q.wb &&
+                        q.foff % B == 0 && bytes % B == 0 &&
+                        (uintptr_t)q.dst % (uintptr_t)B == 0;
+        if (ok) direct_bytes += bytes;
+        (ok ? direct : windowed).push_back(q);
+    }
+    int64_t read_bytes = 0;
+    if (!direct.empty()) {
+        std::sort(direct.begin(), direct.end(),
+                  [](const LoadRun& a, const LoadRun& b) { return a.foff < b.foff; });
+        const int nthreads = (int)std::max(1, std::min<int>(4, (int)(std::thread::hardware_concurrency() / 4)));
+        /* Contiguous stretches of file per thread, equal in bytes: each reads its range in order. */
+        std::vector<int> cut((size_t)nthreads + 1, (int)direct.size());
+        {
+            int64_t sofar = 0, t = 0;
+            cut[0] = 0;
+            for (size_t i = 0; i < direct.size(); ++i) {
+                sofar += (direct[i].ny - 1) * direct[i].sp + direct[i].wb;
+                while (t + 1 < nthreads && sofar >= direct_bytes * (t + 1) / nthreads) cut[++t] = (int)i + 1;
+            }
+        }
+        std::vector<int> rc((size_t)nthreads, RAD_OK);
+        std::vector<std::thread> th;
+        for (int t = 0; t < nthreads; ++t) {
+            if (cut[(size_t)t + 1] <= cut[(size_t)t]) continue;
+            th.emplace_back([&, t] {
+                DirectFile f;
+                int r = f.open(cfg_.model.c_str(), RAD_DIO_READ);
+                for (int i = cut[(size_t)t]; r == RAD_OK && i < cut[(size_t)t + 1]; ++i) {
+                    const LoadRun& q = direct[(size_t)i];
+                    r = f.read_at(q.dst, q.foff, (q.ny - 1) * q.sp + q.wb);
+                }
+                rc[(size_t)t] = r;
+            });
+        }
+        for (std::thread& x : th) x.join();
+        for (int r : rc)
+            if (r != RAD_OK) return undo(r, fmt("%s of %s read straight from the container: %s",
+                                                humanb(direct_bytes).c_str(), humanb(total).c_str(),
+                                                rad_strerror(r)));
+        read_bytes += direct_bytes;
+    }
+    if (!windowed.empty() || !staged.empty()) {
+        std::vector<int> devices;
+        for (auto& r : ranks_) devices.push_back(r->device);
+        RelayoutPool pool(staged);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+        pool.start(workers, 4ll << 30);
+        int64_t windowed_bytes = 0;
+        const int sw_st = sweep_container(file_.get(), windowed, devices, &pool, &windowed_bytes);
+        const int pool_st = pool.finish();
+        read_bytes += windowed_bytes;
+        if (sw_st != RAD_OK || pool_st != RAD_OK) {
+            const int rc = sw_st != RAD_OK ? sw_st : pool_st;
+            return undo(rc, fmt("%s of %s read: %s", humanb(read_bytes).c_str(),
+                                humanb(total).c_str(), rad_strerror(rc)));
+        }
+    }
+    /* The bytes are in place: every rank's tower weights resolve to the buffer from now.. */
+    const void* dev = rad_dev_device_ptr(tower_buf_.p);
+    if (!dev) dev = tower_buf_.p;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        for (const DiskTower& t : disk_towers_) {
+            const int32_t u = t.unit[ri];
+            r.mover.set_tower_address(u, (const uint8_t*)tower_buf_.p + t.offset,
+                                      (const uint8_t*)dev + t.offset);
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            for (size_t k = 0; k < mu.weights.size(); ++k)
+                r.ctx.set_weight_data(mu.weights[k], (void*)((uint8_t*)dev + t.offset + mu.offset[k]));
+        }
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    RAD_INFO("--vision-tower-placement disk: read the encoder towers, %s of planes in %.2f s "
+             "(%.1f GB/s; %s straight from the container, the rest through staging windows), %s "
+             "pinned for the encode", humanb(read_bytes).c_str(), s,
+             s > 0 ? (double)read_bytes / 1e9 / s : 0.0, humanb(direct_bytes).c_str(),
+             humanb(tower_buf_.bytes).c_str());
+    return RAD_OK;
+}
+
+int64_t Engine::tower_hold_ms() {
+    static const int64_t ms = [] {
+        const char* v = std::getenv("RADIANCE_TOWER_DISK_HOLD_MS");
+        return v && *v ? std::atoll(v) : 30000;
+    }();
+    return ms;
+}
+
+bool Engine::tower_hold_expired() const {
+    return tower_buf_.p &&
+           std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - tower_last_use_).count() >= (double)tower_hold_ms();
+}
+
+void Engine::tower_idle_tick() {
+    if (!tower_buf_.p) return;
+    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tower_last_use_).count()
+        < (double)tower_hold_ms())
+        return;
+    release_towers();
+}
+
+/* The encode is over on every rank (the caller's streams are drained; this syncs them again
+ * before the address goes): the towers return to the container. Nothing is written back; an
+ * encoder tower is read-only. */
+void Engine::release_towers() {
+    if (!tower_buf_.p) return;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        rad_stream_sync(r.ctx.stream());
+        for (const DiskTower& t : disk_towers_) {
+            const int32_t u = t.unit[ri];
+            r.mover.set_tower_address(u, nullptr, nullptr);
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            for (rad_weight w : mu.weights) r.ctx.set_weight_data(w, nullptr);
+        }
+    }
+    tower_buf_.reset();
+    RAD_INFO("--vision-tower-placement disk: the encoder towers released");
+}
+
+#endif /* !RAD_LOADER_INTERNALS_TEST */
+
 }  /* namespace rad */

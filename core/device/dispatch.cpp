@@ -613,6 +613,10 @@ void dev_stream_counts(int device, int* open, int* idle) {
     if (dev()->stream_counts) dev()->stream_counts(device, open, idle);
 }
 
+int dev_cp_queues(int device) {
+    return dev()->cp_queues ? dev()->cp_queues(device) : 0;
+}
+
 int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
@@ -1187,8 +1191,8 @@ int rad_xp_supported(int device) {
     return d->xp_supported && d->xp_stream_create && d->ride && d->ride_wait && d->ride_release && d->xp_list &&
            d->xp_behind && d->alloc_uncached && d->free_uncached && d->xp_supported(device);
 }
-int rad_xp_stream_create(RadStream* out) {
-    if (const auto f = dev()->xp_stream_create) return f(out);
+int rad_xp_stream_create(RadStream* out, RadStream beside) {
+    if (const auto f = dev()->xp_stream_create) return f(out, beside);
     return RAD_E_UNSUPPORTED;
 }
 int rad_ride(RadStream s, void** token) {

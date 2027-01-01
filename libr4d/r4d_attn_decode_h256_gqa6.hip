@@ -66,7 +66,7 @@
 // (kv-cache-dtype i4r, abi/rad_kv_i4r.h), a token's row head_dim + 4 bytes: K's nibbles, V's, K's
 // f16 scale, V's. K and V are stored rotated (y = H D x / 16), so the kernel rotates its query once
 // at load (q . k = Rq . Rk) and leaves its partials in the rotated basis; the merge un-rotates each
-// row once (r4d_attn_splitkv_combine*, ROT). A code c widens to (c + 0.5) * scale. Head_dim 256.
+// row once (r4d_attn_splitkv_combine*, ROT). A code c widens to (c + 0.5) * scale. Head_dim 128 or 256.
 #define O_I4R   128
 // O_R6 (with O_I4R): the rotated int6 cache (kv-cache-dtype i6r), the same with 6-bit codes: a
 // token's row 1.5 head_dim + 4 bytes, the low nibbles where i4r's codes are, then K's and V's high
@@ -117,7 +117,7 @@ __host__ __device__ __forceinline__ int r4d_attn_wlo(int ctx, int q_len, int qro
 // The body: its blocks return early (empty slots, tiles past the window), so the chained form
 // (r4d_chain.h) wraps it below rather than bracketing it in place.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, int SPARSE = 0>
 __device__ __forceinline__
 void r4d_attn_decode_body(const R4DArgs& a, int splits)
 {
@@ -136,7 +136,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "the rotated cache's transforms are 128 or 256 wide");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
@@ -219,11 +220,20 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // window token (row 0 reaches furthest back), and the splits divide that range.
     const int wlo0 = WIN ? r4d_attn_wlo(ctx, qlen, 0, a.window) : 0;
     const int tb   = WIN ? wlo0 / TILE : 0;
-    const int neff = ntl - tb;
+    // SPARSE (r4d_glimmer_quest.h): a sorted list of logical 16-token tiles replaces the dense
+    // walk. TILE == BS == 16, so each selected tile is one KV block at its logical position.
+    // Each KV head has its own selection list.
+    const int sp_ns = SPARSE ? r4d_sparse_n(a, seq, kvh) : 0;
+    const bool sp_act = SPARSE && sp_ns > 0;
+    const int* const sp_tiles = sp_act
+        ? a.sparse_tiles + ((size_t)seq * (size_t)a.kv_heads + (size_t)kvh) * a.sparse_stride
+        : nullptr;
+    const int ntl_sp = sp_act ? sp_ns : ntl;
+    const int neff = sp_act ? sp_ns : (ntl - tb);
     const int tps  = (neff + splits - 1) / splits;
-    const int t_lo = tb + sp * tps;
-    if (t_lo >= ntl) return;
-    const int t_hi = min(t_lo + tps, ntl);
+    const int t_lo = (sp_act ? 0 : tb) + sp * tps;
+    if (t_lo >= ntl_sp) return;
+    const int t_hi = min(t_lo + tps, ntl_sp);
 
     // TREE: the block's parents staged once, so each row's walk below reads LDS rather than a
     // chain of dependent global loads. Every early return above is uniform across the block.
@@ -255,12 +265,12 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                                    + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
         if (I4R && (a.i4r_rot & 1)) {
             // The query rotated as the cache's keys are (r4d_kv_i4r.h), in f32, then folded and
-            // narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map rot256_frag takes.
+            // narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map rot_frag_pk takes.
             // Keys stored unrotated (the ablation switch) take the plain load below.
             static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
             static_assert(!I4R || F16, "the rotated query is packed f16");
-            uint32_t qw[16][4];
-            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
+            uint32_t qw[NKS][4];
+            r4d_i4r::rot_frag_pk<HEAD_DIM>(qp, lane, FOLDQ ? mul : 1.0f, qw);
             #pragma unroll
             for (int t = 0; t < NKS; ++t)
                 qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
@@ -570,15 +580,27 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             for (int i = 0; i < NB; ++i) out[i] = bt[t0 + i];
         }
     };
+    auto load_bt_tile = [&](int ti_, int* out) {
+        if constexpr (SPARSE) {
+            if (sp_act) {
+                static_assert(NB == 1 && TILE == 16 && BS == 16,
+                              "sparse tiles are one KV block per logical tile");
+                out[0] = bt[min(sp_tiles[ti_], lastb)];
+                return;
+            }
+        }
+        load_bt(ti_ * NB, out);
+    };
     int blk[NB];
-    if (BTS) load_bt(t_lo * NB, blk);
-    if (GPREV) fetchV(t_lo * TILE, blk);
+    if (BTS) load_bt_tile(t_lo, blk);
+    if (GPREV) fetchV((SPARSE && sp_act ? sp_tiles[t_lo] : t_lo) * TILE, blk);
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
-        const int k0 = ti * TILE;
+        const int lt = (SPARSE && sp_act) ? sp_tiles[ti] : ti;
+        const int k0 = lt * TILE;
         int blkn[NB];
         if (BTS && ti + 1 < t_hi) {
-            load_bt((ti + 1) * NB, blkn);
+            load_bt_tile(ti + 1, blkn);
         }
         if (LDSB) lds_barrier(); else __syncthreads();
 
@@ -608,7 +630,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         else if constexpr (GPREV) { storeV(); }
         else { stageV_chunk(k0, blk, 0); }
         if (LDSB) lds_barrier(); else __syncthreads();
-        if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
+        if (GPREV && ti + 1 < t_hi)
+            fetchV((SPARSE && sp_act ? sp_tiles[ti + 1] : ti + 1) * TILE, blkn);
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
@@ -906,19 +929,23 @@ __device__ __forceinline__ float r4d_gq_clamp(float v) { return fminf(fmaxf(v, -
 
 // The plain decode kernel, and the chained one (r4dchain*, r4d_chain.h) over the same body.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, int SPARSE = 0>
 __global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4d_attn_decode_kernel(const R4DArgs a, int splits)
 {
-    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, splits);
+    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, SPARSE>(a, splits);
 }
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, int SPARSE = 0>
 __global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4dchain_attn_decode(const R4DArgs a, int splits)
 {
-    r4d_chain_wait_vec();
-    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, splits);
+    /* SPARSE walks a device-resident selection buffer written by the Quest kernels a launch
+     * earlier in this chain; the scalar cache invalidating acquire covers the live sequence
+     * lengths, block tables and selection counts. */
+    if constexpr (SPARSE) r4d_chain_wait();
+    else                  r4d_chain_wait_vec();
+    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, SPARSE>(a, splits);
     r4d_chain_done();
 }
 
@@ -946,6 +973,7 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
     if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
+    const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
 
     /* Plain store, or gated + quantised. A lane's DPL columns lie in one 128-column group of
@@ -999,10 +1027,19 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         finish(ob);
         return;
     }
-    const int nef = r4d_attn_tiles(ctx, tile)
-                  - (WIN ? r4d_attn_wlo(ctx, r4d_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
+    const int sp_ns = r4d_sparse_n(a, seq, kvh);
+    const int nef = sp_ns > 0 ? sp_ns
+                  : r4d_attn_tiles(ctx, tile)
+                    - (WIN ? r4d_attn_wlo(ctx, r4d_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
     const int tp_ = (nef + splits - 1) / splits;
-    const int u   = r4d_row_segments(a, seq, tok, ctx, tile, tp_, nef, WIN);
+    int u = r4d_row_segments(a, seq, tok, ctx, tile, tp_, nef, WIN);
+    if (sp_ns > 0) {
+        /* A sparse list is a subset of the dense tiles and the splits cover only the written
+         * segments: cap the read range so no unwritten partial is read. */
+        const int used = (nef + tp_ - 1) / tp_;
+        if (u > used) u = used;
+        if (u > splits) u = splits;
+    }
     const size_t nrow = (size_t)r4d_q_total(a) * a.q_heads * splits;
     const size_t base = (size_t)job * splits;
 
@@ -1080,7 +1117,6 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
         }
     }
 
-    const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
     const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
     float of[DPL];
@@ -1110,7 +1146,8 @@ template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r4dchain_attn_splitkv_combine_vec(const R4DArgs a, int splits, int tile)
 {
-    r4d_chain_wait_vec();
+    /* The rotated caches' merge reads the Quest selection count (a scalar device load). */
+    if constexpr (ROT) r4d_chain_wait(); else r4d_chain_wait_vec();
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0, 0, ROT>(a, splits, tile,
                                                                            R4DGateQuant{});
     r4d_chain_done();
@@ -1151,6 +1188,7 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
     if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
+    const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
 
     /* One thread per column, so a 128-column scale group is four waves, combined through `red`.
      * Reusing `red` is safe: its last read (the total) is behind a barrier before the merge loop,
@@ -1202,11 +1240,19 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
     // block-uniform, so the barriers below stay matched.
     if (ctx <= 0) { finish(0); return; }
     // Segment count, derived exactly as in the decode kernel, including the window's tile floor;
-    // otherwise the merge would read partials no segment wrote.
-    const int nef = r4d_attn_tiles(ctx, tile)
-                  - (WIN ? r4d_attn_wlo(ctx, r4d_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
+    // otherwise the merge would read partials no segment wrote. A Quest sparse launch partitions
+    // its selected tile list instead of the dense tile count.
+    const int sp_ns = r4d_sparse_n(a, seq, kvh);
+    const int nef = sp_ns > 0 ? sp_ns
+                  : r4d_attn_tiles(ctx, tile)
+                    - (WIN ? r4d_attn_wlo(ctx, r4d_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
     const int tp_ = (nef + splits - 1) / splits;
-    const int u   = r4d_row_segments(a, seq, tok, ctx, tile, tp_, nef, WIN);
+    int u = r4d_row_segments(a, seq, tok, ctx, tile, tp_, nef, WIN);
+    if (sp_ns > 0) {
+        const int used = (nef + tp_ - 1) / tp_;
+        if (u > used) u = used;
+        if (u > splits) u = splits;
+    }
     const size_t nrow = (size_t)r4d_q_total(a) * a.q_heads * splits;
     const size_t base = (size_t)job * splits;
 
@@ -1266,7 +1312,6 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
     #pragma unroll
     for (int i = 0; i < CHAINS; ++i) av += ch[i];
 
-    const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
     const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
     float x = tot > 0.0f ? av * vd / tot : 0.0f;
@@ -1305,7 +1350,7 @@ template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r4dchain_attn_splitkv_combine(const R4DArgs a, int splits, int tile)
 {
-    r4d_chain_wait_vec();
+    if constexpr (ROT) r4d_chain_wait(); else r4d_chain_wait_vec();
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, 0, ROT>(a, splits, tile, R4DGateQuant{});
     r4d_chain_done();
 }
@@ -1454,13 +1499,19 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 
 // The windowed legs' decode (WIN = 1): the attention kernel at the gqa-aligned height, then the
 // merge, one wave per row when there are enough rows and the segment count fits a wave, else the
-// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows, and
-// the full-attention legs' merge constants (two rows a block, the wave form from 256 rows).
+// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows (128 or
+// 256 where the unit raises MAX_ROWS: eight or sixteen waves), and the full-attention legs' merge
+// constants (two rows a block, the wave form from 256 rows).
 // Returns 0, a negative code for a shape it does not serve, or -100 - hipError_t.
-template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64>
-static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
+template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64, bool GATED = false>
+static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s,
+                                 const R4DGateQuant* gq = nullptr) {
     constexpr int TILE = 16, BS = 16, JPB = 2, VECMIN = 256, PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
+    if constexpr (GATED) {
+        /* Only the rotated int8 codes (GQ 3) are instantiated: the windowed ghq rows' quantiser. */
+        if (!gq || !gq->rot) return -6;
+    }
     if (a->q_heads / a->kv_heads != GQA) return -2;
     const int rows = a->q_len * GQA;
     if (rows > MAX_ROWS) return -4;
@@ -1476,6 +1527,13 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
+    else if constexpr (MAX_ROWS > 128) {
+        /* Sixteen waves hold a 16-row verify at gqa 16, as the full-attention gqa-16 leg does
+         * (g8_decode_launch); a wave past the last row computes and stores nothing. */
+        if      (nw > 8) R4D_WIN_LAUNCH(16);
+        else if (nw > 4) R4D_WIN_LAUNCH(8);
+        else             R4D_WIN_LAUNCH(4);
+    }
     else if constexpr (MAX_ROWS > 64) {
         if (nw > 4) R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
         else        R4D_WIN_LAUNCH(4);
@@ -1487,18 +1545,39 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if (e != hipSuccess) return -100 - (int)e;
 
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
-    if (splits <= 64 && jobs3 >= VECMIN && a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1>),
-                           dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
-    else if (splits <= 64 && jobs3 >= VECMIN)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1>),
-                           dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
-    else if (a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
-                           dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
-    else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
-                           dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
+    if constexpr (GATED) {
+        /* gate_had_quant_i8g's epilogue in the merge: the gated bf16 product stays in `out`, its
+         * width-128 Hadamard and int8 codes go to q8 / q8_scale. */
+        if (splits <= 64 && jobs3 >= VECMIN && a->chain)
+            hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF16, JPB, 1, 3>),
+                               dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE,
+                               *gq);
+        else if (splits <= 64 && jobs3 >= VECMIN)
+            hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, 1, 3>),
+                               dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE,
+                               *gq);
+        else if (a->chain)
+            hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF16, 1, 3>),
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits,
+                               TILE, *gq);
+        else
+            hipLaunchKernelGGL((r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, 1, 3>),
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits,
+                               TILE, *gq);
+    } else {
+        if (splits <= 64 && jobs3 >= VECMIN && a->chain)
+            hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1>),
+                               dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
+        else if (splits <= 64 && jobs3 >= VECMIN)
+            hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1>),
+                               dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
+        else if (a->chain)
+            hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+                               dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
+        else
+            hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+                               dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
+    }
     e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
 }

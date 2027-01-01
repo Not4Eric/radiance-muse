@@ -16,6 +16,7 @@
 #include "diag/diag.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <regex>
@@ -705,7 +706,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
-        { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
+        { "--vision-tower-placement", { "disk" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
@@ -715,6 +716,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
+        { "--checkpoint-inside", { "on" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
         { "--prefill-tail-snapshot", { "off" } },
@@ -723,7 +725,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
-        { "--prefix-resume", { "nearest" } },
+        { "--prefix-resume", { "nearest" } }, { "--reply-snapshot", { "on" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
@@ -787,6 +789,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--document-timeout", { "5" } }, { "--document-cache-mib", { "0" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
+        { "--heat-decay", { "0.9" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
         { "--per-card-budget", { "on" } },
         { "--draft-expert-placement", { "host" } },
@@ -1604,6 +1607,60 @@ TEST(prefix_resume_is_exact_unless_nearest_is_asked_for) {
     CHECK_EQ(parse({ "--prefix-resume", "deepest" }, &c), RAD_E_INVAL);
 }
 
+/* --checkpoint-inside is auto by default (the engine resolves it against the plugin and
+ * --prefix-resume); on and off are taken, any other word refused, and the report shows which. */
+TEST(checkpoint_inside_is_auto_on_or_off) {
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-inside") return r;
+        return diag::ConfigRow{};
+    };
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_inside, -1);
+    CHECK_EQ(d.ckpt_inside_cuts, 0ll);
+    CHECK_EQ(row(d).value, std::string("auto"));
+    CHECK_EQ(row(d).source, std::string("default"));
+    for (const auto& [arg, want] : std::vector<std::pair<const char*, int>>{
+             { "on", 1 }, { "off", 0 }, { "auto", -1 } }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-inside", arg }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_inside, want);
+        CHECK_EQ(row(c).value, std::string(arg));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "nearest", "true", "1", "", "On" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-inside", bad }, &c), RAD_E_INVAL);
+    }
+}
+
+/* The checkpoints a chunk takes inside it: the engine's cap, but no more than the intervals the
+ * budget crosses and at least one; none with a span, no prefix cache, no slots or no interval.
+ * The checkpoint stage and the scheduler size by this one count. */
+TEST(checkpoints_inside_a_chunk_are_the_intervals_it_crosses_under_the_cap) {
+    Config c;
+    c.ckpt_inside_cuts = 8;
+    c.checkpoint_interval = 2048;
+    for (const auto& [tok, want] : std::vector<std::pair<int64_t, int64_t>>{
+             { 8192, 4 }, { 4096, 2 }, { 2048, 1 }, { 1024, 1 }, { 6144, 3 }, { 65536, 8 } }) {
+        c.max_tok = tok;
+        CHECK_EQ(c.ckpt_inside_count(), want);
+    }
+    c.max_tok = 8192;
+    Config off = c;
+    off.ckpt_inside_cuts = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.prefill_span = 2;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.prefix_cache = false;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.checkpoint_slots = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+    off = c; off.checkpoint_interval = 0;
+    CHECK_EQ(off.ckpt_inside_count(), 0ll);
+}
+
 /* --checkpoint-slots is auto by default, resolved by the engine once a snapshot's size is known;
  * a count is taken as given, 0 included, and the report shows which. */
 TEST(the_checkpoint_slots_are_auto_or_a_count) {
@@ -2254,6 +2311,25 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     unsetenv("RAD_TEST_EMPTY_API_KEY");
 }
 
+TEST(heat_decay_parses_default_and_validates_range) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(std::fabs(d.heat_decay - 0.985f) < 1e-6f);
+    CHECK(!d.given.count("--heat-decay"));
+
+    for (const auto& [s, want] : std::vector<std::pair<const char*, float>>{
+             { "0", 0.0f }, { "0.90", 0.90f }, { "0.985", 0.985f }, { "1", 1.0f } }) {
+        Config c;
+        CHECK_EQ(parse({ "--heat-decay", s }, &c), RAD_OK);
+        CHECK(std::fabs(c.heat_decay - want) < 1e-6f);
+        CHECK(c.given.count("--heat-decay") > 0);
+    }
+
+    for (const char* bad : { "-0.01", "1.01", "nan", "abc", "" })
+        CHECK_EQ(parse_fresh({ "--heat-decay", bad }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--heat-decay" }), RAD_E_INVAL);
+}
+
 TEST(autodiagnose_flag_and_mutual_exclusion) {
     Config c;
     CHECK_EQ(parse({ "--autodiagnose" }, &c), RAD_OK);
@@ -2261,6 +2337,24 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+/* The engine chooses the prefill chunk only where the operator named none of the flags that bound
+ * it (Engine::auto_chunk), so a named flag must be recorded as given and an unnamed one not. */
+TEST(the_prefill_chunk_flags_are_recorded_as_given_only_when_named) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.given.count("--max-num-batched-tokens"), 0u);
+    CHECK_EQ(d.given.count("--checkpoint-interval"), 0u);
+    CHECK_EQ(d.given.count("--prefill-span"), 0u);
+    CHECK_EQ(d.max_tok, 2048ll);
+    CHECK_EQ(d.checkpoint_interval, 2048ll);
+    Config c;
+    CHECK_EQ(parse({ "--max-num-batched-tokens", "2048", "--checkpoint-interval", "4096",
+                     "--prefill-span", "2" }, &c), RAD_OK);
+    CHECK_EQ(c.given.count("--max-num-batched-tokens"), 1u);
+    CHECK_EQ(c.given.count("--checkpoint-interval"), 1u);
+    CHECK_EQ(c.given.count("--prefill-span"), 1u);
 }
 
 RAD_TEST_MAIN()

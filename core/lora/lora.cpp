@@ -134,11 +134,23 @@ struct MapIndex {
 /* Is checkpoint tensor `src` an adapter target? A token model: its leaf is in the target list and
  * it is in the trunk. A generator: it is under a declared root, and its leaf is in the list or the
  * list is "*". */
+bool target_match(const TargetSet& targets, const std::string& mod, const std::string& leaf) {
+    if (targets.count(leaf) || targets.count(mod)) return true;
+    for (const std::string& t : targets) {
+        if (t.find('.') == std::string::npos) continue;
+        if (mod.size() > t.size() && mod[mod.size() - t.size() - 1] == '.' &&
+            mod.compare(mod.size() - t.size(), t.size(), t) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool source_hit(const Program& prog, const TargetSet& targets, const std::string& src) {
     std::string leaf;
-    if (module_of(src, &leaf).empty()) return false;
-    if (!gen_scope(prog)) return targets.count(leaf) && !excluded_source(src);
-    if (!targets.count("*") && !targets.count(leaf)) return false;
+    const std::string mod = module_of(src, &leaf);
+    if (mod.empty()) return false;
+    if (!gen_scope(prog)) return target_match(targets, mod, leaf) && !excluded_source(src);
+    if (!targets.count("*") && !target_match(targets, mod, leaf)) return false;
     for (const LoraRoot& r : prog.lora_roots)
         if (src.compare(0, r.native.size(), r.native) == 0) return true;
     return false;

@@ -144,6 +144,7 @@ static inline int fill_paged_row(const RadArgs* a, R4DArgs* r, int expect_head_d
     r->window      = (int)r4d_geti_or(a, "window", 0);
     r->causal      = (int)r4d_geti_or(a, "causal", 1);
     r->causal_seq  = nullptr;
+    r->max_seqs    = (int)r4d_geti_or(a, "max_seqs", 0);
 
     /* Softmax scale; defaults to 1/sqrt(head_dim). */
     r->scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)head_dim));

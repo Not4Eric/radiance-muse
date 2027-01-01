@@ -959,6 +959,12 @@ private:
      * arena's sizing declares differ only in max_tok. */
     RadBuildCtx build_ctx(int rank, int64_t max_tok) const;
     void probe_arena_levels();
+    /* The prefill chunk, chosen from the machine where the operator named none: see auto_chunk in
+     * engine_bringup.cpp. Runs before the real declare, which sizes the arena by cfg_.max_tok. */
+    void auto_chunk();
+    /* True when auto_chunk raised max_tok above the default: probe_arena_levels then keeps the default's
+     * levels, so a step the default stages is staged still (arena_ladder). */
+    bool chunk_raised_ = false;
     int  step_loop();
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
@@ -1038,9 +1044,37 @@ private:
         void* p = nullptr;
         int64_t bytes = 0;
         void* reserve(int64_t want);
+        /* Frees now. Not move-assigned: the destructor suppresses the implicit move, so
+         * `x = PinnedBytes{}` would copy the fields and leak the old allocation. */
+        void reset();
         ~PinnedBytes();
     };
     PinnedBytes enc_readback_;
+    /* --vision-tower-placement disk. The encoder towers are nowhere between images: no VRAM, no
+     * pinned host memory. Before a pass that encodes, load_towers reads them out of the container
+     * into `tower_buf_`, one pinned allocation every rank reads zero-copy, and hands each rank the
+     * address (Mover::set_tower_address); release_towers takes it back once every stream has
+     * drained. Built by load_weights from rank 0's plan. */
+    struct DiskTower {
+        std::string          key;       /* the first weight's name: the same unit on every rank */
+        int64_t              offset = 0;/* of the unit inside the buffer */
+        int64_t              bytes = 0;  /* the unit's padded extent */
+        std::vector<rad_weight> weights;
+        std::vector<int32_t> unit;      /* per rank: the plan's unit index, -1 if it has none */
+    };
+    std::vector<DiskTower> disk_towers_;
+    int        load_towers(std::string* why);
+    void       release_towers();
+    /* Called every idle turn of the step loop, with the card gate dropped: lets the buffer go
+     * once no encode has used it for the hold. A conversation's next turn usually carries the
+     * same picture again (a linear-state model resumes no prefix shorter than its first
+     * checkpoint), so releasing at once would re-read the towers for every turn. */
+    void       tower_idle_tick();
+    /* True when a held tower buffer is past its hold and the gate must drop for the tick. */
+    bool       tower_hold_expired() const;
+    static int64_t tower_hold_ms();
+    PinnedBytes tower_buf_;
+    std::chrono::steady_clock::time_point tower_last_use_{};
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the
@@ -1136,9 +1170,9 @@ private:
         uint64_t cyc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
         uint64_t acc[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {}, acc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
     } depth_stats_;
-    std::chrono::steady_clock::time_point depth_e1_{};   /* the last step's first statistic */
+    std::chrono::steady_clock::time_point depth_e1_{};   /* the last first statistic read */
     uint64_t      depth_logged_ = 0;                     /* depth_stats_.rows at the last line */
-    int           depth_last_ = 0;                       /* and the deepest chain that step made */
+    int           depth_last_ = 0;                       /* the last step's depth, 0 if unread */
     /* --draft-depth-load (sched/draft_depth.h): the load-aware rule and the late choice of the
      * verify's rows, for a step that drafts for depth_cfg_.load_from sequences or more, and the
      * online calibration of the tables they read. */
@@ -1249,8 +1283,20 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
+    /* The checkpoints a prefill alone in its step carries inside its chunk (--checkpoint-inside,
+     * ChunkGeometry::inside), 0 where none does or the stage was not carved; each is one of the
+     * stage's snapshots (KVManager::ckpt_stage(k)). */
+    int64_t ckpt_cuts_ = 0;
+    std::vector<int32_t> ckpt_cut_rows_;   /* ckpt_stage_arm: the armed step's cuts */
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --checkpoint-inside: Config::ckpt_inside_cuts from the flag, the plugin's count
+     * (rad_arch_ckpt_cuts) and --prefix-resume, before auto_chunk (which then keeps the
+     * interval). Logs one line either way, once at load. */
+    void resolve_ckpt_inside();
+    /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
+    void reply_snapshot_open();
+    int  save_replies(bool* issued);
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);

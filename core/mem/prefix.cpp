@@ -465,11 +465,14 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
-    best->second.used = best->second.resumed = ++clock_;
+    const uint64_t clock = ++clock_;
+    best->second.used = best->second.resumed = clock;
     best->second.used_ns = now;
     handed_.push_back(best->first);
     ++stats_.ckpt_hits;
-    if (session != 0) take_over(session, hs, hit.n_attn_tokens);
+    /* A hit is a use of the whole chain: stamp every valid snapshot on it with the same clock so
+     * its blocks and snapshots age together, and re-parent them to the admitted session. */
+    take_over(session, hs, hit.n_attn_tokens, clock, now);
     return hit;
 }
 
@@ -633,7 +636,9 @@ int PrefixCache::insert(uint64_t session,
     /* The session index names no blocks, so it is kept with or without a host copy. */
     if (tiers_) tiers_->note_session(session, hs, n_tokens, now, label, lora_slot);
 
-    take_over(session, hs, n_full * block_size_);
+    /* A publish is a use of the whole chain too: its stale snapshots must not age out while the
+     * blocks they sit on stay fresh. */
+    take_over(session, hs, n_full * block_size_, ++clock_, now);
     return RAD_OK;
 }
 
@@ -758,7 +763,7 @@ BlockHash PrefixCache::prefix_key(const std::vector<int32_t>& tokens,
 }
 
 void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
-                            int64_t upto) const {
+                            int64_t upto, uint64_t clock, uint64_t now_ns) const {
     if (block_size_ <= 0 || upto <= 0 || hs.empty() || ck_positions_.empty()) return;
     const int64_t max_pos = std::min(upto, (int64_t)hs.size() * block_size_);
     /* Only the snapshot whose key is the chain hash at its position is on this chain; probe the
@@ -769,7 +774,11 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
         auto it = ck_by_prefix_.find(hs[(size_t)(pos / block_size_ - 1)]);
         if (it == ck_by_prefix_.end()) continue;
         Ckpt& c = it->second;
-        if (c.doomed || c.session == session || c.pos != pos) continue;
+        if (c.doomed || c.pos != pos) continue;
+        /* Chain-wide recency: every valid snapshot on the chain ages with its blocks, so a
+         * conversation is evicted as one chain rather than one snapshot at a time. */
+        if (c.valid) { c.used = clock; c.used_ns = now_ns; }
+        if (session == 0 || c.session == session) continue;
         auto old = ck_by_session_.find(c.session);
         if (old != ck_by_session_.end()) {
             old->second.erase(std::remove(old->second.begin(), old->second.end(), it->first),
@@ -1495,12 +1504,21 @@ int64_t PrefixCache::retain(uint64_t session) {
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     std::vector<int64_t> pos;
-    for (const auto& a : all) pos.push_back(a.first);
+    uint64_t tip_made = 0;
+    for (const auto& a : all) {
+        pos.push_back(a.first);
+        auto e = ck_by_prefix_.find(a.second);
+        /* The guard below asks whether a snapshot was resumed from since the session's deepest
+         * committed tip was written. An uncommitted reservation (the prefill's next tip) has a
+         * later `made` clock but is not a committed tip yet; comparing against it would release
+         * the anchor a rolling append-only turn resumes from whenever that reservation aborts. */
+        if (e != ck_by_prefix_.end() && e->second.valid && !e->second.doomed)
+            tip_made = e->second.made;
+    }
     std::vector<int64_t> keep;
     policy_->select(pos, &keep);
     /* A policy may return its keep set in any order; the lookup below needs it sorted. */
     std::sort(keep.begin(), keep.end());
-    const uint64_t tip_made = all.empty() ? 0 : ck_by_prefix_.find(all.back().second)->second.made;
 
     int64_t freed = 0;
     for (const auto& a : all) {
@@ -1513,10 +1531,7 @@ int64_t PrefixCache::retain(uint64_t session) {
         /* Keep slots pinned by an in-progress off-lock prefix-cache save so retention does not
          * drop snapshots whose memory cannot be reclaimed until the write finishes. */
         if (kv_ && kv_->checkpoint_pinned(e->second.slot)) { kept.push_back(a.second); continue; }
-        /* And one a lookup resumed from since the session's tip was written. The policy places
-         * its ladder from the tip, but a later turn that resumed below the tip has left this
-         * chain there (a rewritten last message), and its next turn most likely resumes there
-         * again. */
+        /* And one a lookup resumed from since the session's (deepest committed) tip was written. */
         if (e->second.resumed > tip_made) { kept.push_back(a.second); continue; }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
@@ -1576,18 +1591,56 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         for (const auto& s : ck_by_session_) sessions.push_back(s.first);
         for (uint64_t s : sessions) retain(s);
         if (kv_->alloc_checkpoint(&slot) < 0) {
-            /* Evict the least recently used snapshot, where a use is its reservation or a lookup
-             * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). A tip gets
-             * no protection beyond its recency: sessions are request ids, and a client that
-             * rewrites its last message leaves one tip per turn that no later turn reaches, while
-             * the anchor every turn resumes from is used each turn. */
+            /* Never evict one handed out or reserved this step (its admission restores from the
+             * slot ahead of the step; the save lands in it after). Rung-weighted chain age: a
+             * chain-wide stamp gives every snapshot on one chain the same `used`, and the rungs
+             * differ in how much a conversation loses if they go. Weighting the age by rung kind
+             * (resume points: tip or latest resumed anchor, weight 1; interior ladder rungs:
+             * weight 1.5) lets a waiting append-only conversation's tip outlive active interior
+             * rungs, while a stale conversation's tip still has enough age to go before an active
+             * chain loses an interior rung. Ties break by higher weight, then older chain clock,
+             * then shallower position. */
+            std::unordered_set<BlockHash, BlockHashHash> tips, anchors;
+            for (const auto& kvp : ck_by_session_) {
+                const BlockHash* tip = nullptr;
+                const BlockHash* anchor = nullptr;
+                uint64_t tip_pos = 0, resumed = 0;
+                for (const BlockHash& h : kvp.second) {
+                    auto e = ck_by_prefix_.find(h);
+                    if (e == ck_by_prefix_.end() || !e->second.valid || e->second.doomed) continue;
+                    if (!tip || e->second.pos > tip_pos) { tip = &h; tip_pos = e->second.pos; }
+                    if (e->second.resumed > resumed) { resumed = e->second.resumed; anchor = &h; }
+                }
+                if (!tip) continue;
+                tips.insert(*tip);
+                if (resumed > 0 && anchor && anchor != tip) anchors.insert(*anchor);
+            }
+            /* Scaled to half-ticks so 1.0 and 1.5 are both exact integers. */
+            auto weight2 = [&](const BlockHash& key) -> uint64_t {
+                if (tips.count(key)) return 2;      /* 1.0: the tip a turn resumes from */
+                if (anchors.count(key)) return 2;   /* 1.0: latest resumed rewrite anchor */
+                return 3;                           /* 1.5: interior ladder rung */
+            };
             const Ckpt* victim = nullptr;
+            uint64_t victim_score = 0, victim_weight = 0;
             for (const auto& kvp : ck_by_prefix_) {
                 if (handed(kvp.first) || reserved(kvp.first) ||
                     kv_->checkpoint_pinned(kvp.second.slot))
                     continue;
-                if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
+                const Ckpt& c = kvp.second;
+                const uint64_t w = weight2(kvp.first);
+                const uint64_t age = clock_ >= c.used ? clock_ - c.used : 0;
+                const uint64_t score = (age * w) / 2;
+                if (!victim || score > victim_score ||
+                    (score == victim_score &&
+                     (w > victim_weight ||
+                      (w == victim_weight &&
+                       (c.used < victim->used ||
+                        (c.used == victim->used && c.pos < victim->pos)))))) {
+                    victim = &c;
+                    victim_score = score;
+                    victim_weight = w;
+                }
             }
             if (!victim) {
                 ++stats_.ckpt_refused;
@@ -1623,6 +1676,30 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     reserved_.push_back(prefix);
     *slot_out = slot;
     return RAD_OK;
+}
+
+int PrefixCache::reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                                          int32_t* slot_out) {
+    /* The deepest snapshot below the reply's is the prompt's own. It counts as resumed from: ahead
+     * of the reservation, which may evict the least recently used one, and again behind it, so that
+     * retention, which now places its ladder from the reply's, keeps it until a newer tip. */
+    auto use_own = [&] {
+        const auto it = ck_by_session_.find(session);
+        if (it == ck_by_session_.end()) return;
+        Ckpt* own = nullptr;
+        for (const BlockHash& h : it->second) {
+            const auto e = ck_by_prefix_.find(h);
+            if (e == ck_by_prefix_.end() || e->second.pos >= pos) continue;
+            if (!own || e->second.pos > own->pos) own = &e->second;
+        }
+        if (!own) return;
+        own->used = own->resumed = ++clock_;
+        own->used_ns = rad_mono_ns();
+    };
+    use_own();
+    const int rc = reserve_checkpoint(session, pos, prefix, slot_out);
+    if (rc >= 0) use_own();
+    return rc;
 }
 
 void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
@@ -1812,9 +1889,9 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last, bo
     for (const auto& kvp : ck_by_prefix_) {
         const Ckpt& c = kvp.second;
         if (!c.valid || handed(kvp.first) || reserved(kvp.first)) continue;
-        auto e = map_.find(kvp.first);
-        const uint64_t used = std::max(c.used_ns, e == map_.end() ? 0 : e->second.used_ns);
-        if (used < cutoff) gone.push_back(kvp.first);
+        /* A chain-wide stamp keeps every valid snapshot of a hit or published chain in this same
+         * recency order, which reserve_checkpoint()'s pressure eviction also uses. */
+        if (c.used_ns < cutoff) gone.push_back(kvp.first);
     }
     for (const BlockHash& h : gone) {
         auto it = ck_by_prefix_.find(h);

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -101,7 +102,7 @@ namespace {
 /* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
-constexpr int64_t kDmaBehindMax = 2048;
+constexpr int64_t kDmaBehindMax = 3584;
 
 }  /* namespace */
 
@@ -177,6 +178,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     for (const MoveUnit& mu : plan.units) n_layers_ = std::max(n_layers_, mu.layer + 1);
     pools_.clear();
     pools_.resize(plan.classes.size());
+    demand_mean_ = 0.0f;
+    demand_mean_by_class_.assign(plan.classes.size(), 0.0f);
+    turn_boost_ = 0;
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
     std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0);
@@ -206,6 +210,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
         } else if (mu.tier == Tier::HostPinned) {
+            /* --vision-tower-placement disk: no slot on any rank. Engine::load_towers reads the
+             * unit into a pinned buffer when an encode needs it and hands every rank its address
+             * through set_tower_address. */
+            if (mu.tower_disk) continue;
             if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
@@ -786,6 +794,19 @@ void* Mover::unit_base(int32_t unit) const {
     /* An unstaged file-tier unit has no address; a kernel cannot read from disk, so a caller
      * that gets null must stage the unit or refuse. */
     return nullptr;
+}
+
+/* --vision-tower-placement disk: the address every weight of a unit resolves to until the next
+ * call, on every rank that reads the unit (rank 0 read it into one buffer the others share).
+ * Published settled: the bytes are in pinned host memory before this is called, and the encode
+ * pass that reads them has not been issued. A null address returns the unit to "nowhere". */
+void Mover::set_tower_address(int32_t unit, const void* host, const void* dev) {
+    if (unit < 0 || (size_t)unit >= unit_.size()) return;
+    UnitState& us = unit_[(size_t)unit];
+    if (!plan_->units[(size_t)unit].tower_disk) return;
+    us.shared_host = host;
+    us.shared_dev  = dev;
+    republish(unit);
 }
 
 void Mover::republish(int32_t unit) {
@@ -3082,11 +3103,17 @@ int Mover::balance(HeatEngine* heat) {
         if (cfg_.turnover_adaptive) {
             /* Three steps of the mean swaps a step (a swap holds its slot about three steps,
              * RAD_PLACE_TURNOVER_SLOTS), between the floor and the configured count; all of
-             * them while a starved promotion is recent. The mean is over every class, so a
-             * class keeps a little more than its own share asks for. */
+             * them while a starved promotion is recent. Each class follows its own mean, so an
+             * idle class cannot shrink a busy class's reserve. The A/B switch selects the old
+             * global mean. */
+            static const bool per_class_demand = [] {
+                const char* e = std::getenv("RADIANCE_MOVER_DEMAND_DIV");
+                return !(e && e[0] == '0');
+            }();
+            const float dm = per_class_demand ? demand_mean_by_class_[c] : demand_mean_;
             const int64_t floor_ = std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0));
             const int64_t want = turn_boost_ > 0 ? cp.n_turn : std::min<int64_t>(
-                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
+                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * dm)));
             cp.turn_now = want >= cp.turn_now ? want : std::max(want, cp.turn_now - kTurnShrink);
         } else {
             cp.turn_now = cp.n_turn;
@@ -3152,9 +3179,16 @@ int Mover::balance(HeatEngine* heat) {
     return flush_moves();
 }
 
-void Mover::swap_demand(int64_t proposed) {
-    if (!cfg_.turnover_adaptive) return;
-    demand_mean_ += ((float)std::max<int64_t>(proposed, 0) - demand_mean_) / kTurnMean;
+void Mover::swap_demand(const std::vector<Swap>& proposed) {
+    if (!cfg_.turnover_adaptive || !plan_) return;
+    demand_mean_ += ((float)proposed.size() - demand_mean_) / kTurnMean;
+    for (float& mean : demand_mean_by_class_) mean -= mean / kTurnMean;
+    for (const Swap& s : proposed) {
+        if (s.promote < 0 || (size_t)s.promote >= plan_->units.size()) continue;
+        const int c = plan_->units[(size_t)s.promote].slab_class;
+        if (c >= 0 && (size_t)c < demand_mean_by_class_.size())
+            demand_mean_by_class_[(size_t)c] += 1.0f / kTurnMean;
+    }
     if (turn_boost_ > 0) --turn_boost_;
 }
 

@@ -112,7 +112,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
     uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
-    uint32_t w_ld = 0) {
+    uint32_t w_ld = 0, uint32_t n_blk0 = 0, uint32_t n_blk_count = 0) {
     static_assert(!ROWM || (RB == 0 && !ROWF && SB == kBlock),
                   "the container-form tile is the per-row int8 one");
     static_assert(!ROWF || RB == 0 || RB == 32,
@@ -139,7 +139,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // (r4d_cliff_rows); blocks past the real m_blks * n_blks tiles exit before touching memory or
     // `pre`.
     const uint32_t m_blks = (M + kBM - 1u) / kBM;
-    const uint32_t n_blks = N / kPBN;
+    const uint32_t n_blks = n_blk_count ? n_blk_count : N / kPBN;
     const uint32_t total_blks = m_blks * n_blks;
     const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
     if (lin >= total_blks) return;
@@ -163,7 +163,13 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         bm = blockIdx.x;
         bn = blockIdx.y;
     }
-    const uint32_t m0 = bm * kBM, n0 = bn * kPBN;
+    // One value for all lanes. Told so, the compiler keeps what derives from it in scalar registers.
+    bm = __builtin_amdgcn_readfirstlane(bm);
+    bn = __builtin_amdgcn_readfirstlane(bn);
+    const uint32_t m0 = bm * kBM, n0 = (bn + n_blk0) * kPBN;
+    /* The fragment plane `W` holds only the launched N-tile chunk: its tiles are indexed from the
+     * chunk's start, while outputs, row scales and the container's own weight (ROWM) are global. */
+    const uint32_t wn0 = bn * kPBN;
     const uint32_t ksuper = K / kSuperK, nkb = K / SB;
     pre.begin(bm, bn, &s_a[0][0]);
 
@@ -177,7 +183,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const float* const s_blk = Sa + (size_t)m0 * sa_ld;
     const uint32_t s_off = (min(m0 + (tid % kBM), M - 1u) - m0) * sa_ld * (uint32_t)sizeof(float);
     // This wave's weight tiles, kTileBytes a 64-k supertile, `ksuper` supertiles a tile row.
-    const uint32_t wt0 = n0 / 16u + ww * kPTW;
+    const uint32_t wt0 = wn0 / 16u + ww * kPTW;
     const uint8_t* w_wave[kPTW];
     const uint16_t* sw_wave_t[kPTW];
 #pragma unroll
@@ -233,8 +239,9 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     /* A 128-wide signed int8 dot product satisfies |sum| <= 128 * 128 * 128 = 2^21 < 2^22, so
      * starting the int32 accumulator at kRbBias (0x4B400000, 12582912.0f) makes the slot read as
      * f32 equal 12582912.0f + sum with zero rounding, and subtracting kRbBiasF is bit-exact to
-     * (float)sum while using VOPD-eligible v_add_f32 instead of v_cvt_f32_i32. */
-    constexpr bool kBiasAcc = (RB != 0) || (SB == kBlock);
+     * (float)sum while using VOPD-eligible v_add_f32 instead of v_cvt_f32_i32. A 256-wide one stays
+     * below 2^22 too, because weight codes are within +-127: 256 * 128 * 127 = 4161536 < 4194304. */
+    constexpr bool kBiasAcc = (RB != 0) || (SB == kBlock) || (SB == 256u);
     constexpr uint32_t kCI = RB == 8 ? kPTW : 1u;   // corr's tiles: one per tile, or the wave's
     f8v raw[kPTW][kPTA], out[kPTW][kPTA];
     float corr[kCI][kPTA];
@@ -433,9 +440,25 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                         wsc[2 * t + 1] = __uint_as_float(d[t] & 0xFFFF0000u);
                     }
                 }
+                /* -bias * scale is exact (a bf16 scale has 8 significant bits, the bias is 3 * 2^22), so
+                 * fma(raw, wsc, wbias) is sum * wsc rounded once: a slot folds in two instructions, not
+                 * three. The activation's scale is a full f32; its product with the bias would round. */
+                float wbias[8];
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t) wbias[t] = -kRbBiasF * wsc[t];
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j) {
                     const float as = asv[j];
+                    if constexpr (kBiasAcc) {
+                        float rw[8];
+#pragma unroll
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            rw[t] = __builtin_fmaf(raw[i][j][t], wsc[t], wbias[t]);
+#pragma unroll
+                        for (uint32_t t = 0; t < 8u; ++t)
+                            out[i][j][t] = __builtin_fmaf(rw[t], as, out[i][j][t]);
+                        continue;
+                    }
                     float s[8], rf[8];
 #pragma unroll
                     for (uint32_t t = 0; t < 8u; ++t) s[t] = as * wsc[t];
